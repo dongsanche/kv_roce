@@ -1113,3 +1113,34 @@ VL6 上重流的 8MB WQE 占满预留（缓冲 16MB → 两个并发），同 VL
 1. 请求队列内按长度优先（短 WQE 插队）——小请求先 doorbell，预留 64KB 几乎总能满足
 2. 或 per-VL 队列内保留小请求配额（类似 RoCE 的 reserved/scheduling per priority）
 3. 或缓冲预留按请求长度分级（大 WQE 限并发，小 WQE 不受限）
+
+
+### 19.27 RoCE 交换机缓冲"降到正常值"实验：PFC 真正启用后系统挂死
+
+用户要求把 RoCE 交换机（node8）的缓冲降到正常值看效果。实验揭示的事实链：
+
+**先修一个隐藏 bug**：19.21 把 union 设成 FC=NONE 时用的是 `nodeType == "SWITCH"`，
+而 node8 也是 SWITCH 节点——于是 **RoCE 交换机被错误地设成了 NONE，PFC 被整体关掉**。
+这就是 19.25/19.26 里 node8 能堆到 48.5MB 而零 pause 的真正原因——不是 PFC 触发条件不对，
+是它根本没在跑。修复：NONE 只给 node.csv 里没写 PFC 类型的 SWITCH（即 union）。
+
+**PFC 真正启用后的实测（8x8MB incast，缓冲仍为默认 12.5MB）**：
+node8 从 t≈194µs 起向网关发 PFC pause（VL1/VL7 轮流 pause/resume，共 34 帧），
+网关遵守 pause 停止转发 → 1825 接收缓冲填满 → 预留不释放 → 停 doorbell。**反压链
+确实通了**——RoCE 拥塞第一次真正传导到了 1825 和源头。但系统**在完成 30–94% 时挂死**
+（多次运行结果不一：7439 / 15294 / 5221 / 16384 帧），event loop 空转到 475ms。
+
+挂死的机理：node8 的 PFC resume 评估是**事件驱动**的（`OnIngressEnqueued/Released` →
+`CheckPfcThreshold`），只在有包进出 ingress 时才重新决策。一旦网关被 pause、node8
+的 ingress 排空，就没有事件再触发评估；若此刻某个 VL 的 `shared_bytes` 仍停在 xoff 与
+xon 之间（`resume = !pause && shared <= xon`），它既不 pause 也不 resume，网关就永远
+停在 pause 态。KV 协议又没有重传/超时，整个流水线永久停摆。最后一次 resume 在
+t≈3357µs 发出，但网关 Tx 已在 2290–2563µs 停止，之后不再恢复。
+
+**这证实了用户最初的三个判断**：① RoCE 拥塞传不到 UBC——现在能传了，但传过去之后
+系统无法自愈；② 没有自适应速率，源头只能"停"不能"让"；③ 没有重传，任何一段停住
+都是永久的。model 1（doorbell=整 WQE、无节拍、无重传）在 PFC 真正工作的 RoCE
+缓冲下**不能自稳**——这是架构级的结论，不是 bug。
+
+**工作区状态**：union-scope 修复保留（正确性优先）；该 case 在 PFC 启用下会挂死，
+这是待解决的核心问题，不是可以回滚掩盖的。

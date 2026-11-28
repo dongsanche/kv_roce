@@ -4171,7 +4171,10 @@ UbUtils::CreateNode(const std::vector<UbStructuredNodeConfig>& nodes)
         // ASU-side ports neither grant (already unbounded) nor return credit, and the
         // gateway-side ports' transmit credit is unbounded (the 1825's data-window credit
         // accounting at the DPU bounds in-flight bytes instead).
-        if (nodeConfig.nodeType == "SWITCH")
+        // The union is a SWITCH node without an explicit PFC type in node.csv (it inherits the
+        // CBFC default). The RoCE switch is a SWITCH node that declares PFC_DYNAMIC and must
+        // keep its PFC: never strip it.
+        if (nodeConfig.nodeType == "SWITCH" && nodeConfig.flowControl.rfind("PFC", 0) != 0)
         {
             BooleanValue pullMode;
             BooleanValue kvPushMode;
