@@ -6,6 +6,8 @@
 #include <vector>
 #include <deque>
 #include <map>
+#include <queue>
+#include <tuple>
 #include <unordered_map>
 #include "ub-datatype.h"
 #include "ns3/callback.h"
@@ -53,11 +55,26 @@ public:
         uint32_t offset{0};
         uint32_t ubPort{0}; // egress port the request arrived on: the push must use the same
                            // gateway path, or the 1825 flow state splits across gateways.
+        std::queue<std::tuple<uint32_t, uint64_t, uint32_t>> rereads;
+        uint32_t qpn{0};
+        uint64_t wqeLength{0};
     };
+    struct KvQpCredit
+    {
+        uint64_t limit{0};
+        uint64_t inflight{0};
+        std::queue<uint32_t> waiting;
+    };
+    static bool KvCcEnabled();
+    void ChargeKvCredit(uint32_t qpn, uint32_t taskId);
+    void DrainKvCredit(uint32_t qpn);
+    void SubmitKvRead(uint32_t taskId);
     void StartKvPush(uint32_t taskId);
     void PumpKvPush(uint32_t taskId);
     Ptr<UbPort> FirstKvUbPort() const;
     std::map<uint32_t, KvPushTask> m_kvPushTasks;
+    std::map<uint32_t, KvQpCredit> m_kvQps;
+    std::map<uint32_t, uint64_t> m_kvTaskCharged;
 
     static TypeId GetTypeId();
 

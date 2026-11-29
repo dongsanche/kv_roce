@@ -619,6 +619,14 @@ private:
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
 
+    ns3::GlobalValue g_kv_cc =
+        ns3::GlobalValue("UB_KV_CC",
+                         "KV-push congestion scheme 1: the 1825 turns the CNPs it receives into a "
+                         "per-QP byte credit, piggybacked on the CQE to the 1815e, which starts a "
+                         "WQE only while that QP's outstanding WQEs fit in the credit.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
     ns3::GlobalValue g_pull_mode =
         ns3::GlobalValue("UB_PULL_MODE",
                          "Enable per-WQE 1825 pull (also unbounds 1815e-side CBFC credit).",

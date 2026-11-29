@@ -42,7 +42,10 @@ public:
      * Roles are implicit: at the ASU a KV_READ_REQ triggers the SSD read and the active push;
      * at the NPU KV_DATA/KV_DONE complete the task; KV_CREDIT refills the per-flow push credit.
      */
-    void HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t inPort);
+    void HandleKvFrame(Ptr<Packet> frame,
+                       uint32_t sourceNodeId,
+                       uint32_t inPort,
+                       bool fecn = false);
     Ptr<UbJetty> GetOrCreateCtpBoundJetty(uint32_t sourceNode,
                                           uint32_t destNode,
                                           uint32_t srcEntityId,
@@ -167,7 +170,31 @@ private:
         uint64_t remaining{0};
         uint32_t offset{0};
     };
+    struct KvRxTask
+    {
+        uint64_t expected{0};
+        uint32_t baseSeq{0};
+        uint32_t destNode{0};
+        uint8_t vl{0};
+        uint32_t retries{0};
+        EventId idleTimer;
+        EventId holeTimer;
+        std::set<uint32_t> outOfOrder;
+        uint32_t qpn{0};
+        Time lastCnpTime{0};
+    };
+    static uint32_t KvTotalSeq(const KvRxTask& rx);
+    static bool KvCcEnabled();
+    uint32_t KvQpn(const UbTrafficGen::RuntimeTask& task);
+    void SendKvCnp(uint32_t taskId);
+    void SendKvCqe(uint32_t taskId);
     void SendKvReadRequest(const UbTrafficGen::RuntimeTask& task);
+    void SendKvReadRange(uint32_t taskId, uint32_t endSeq);
+    void ArmKvIdleTimer(uint32_t taskId);
+    void ArmKvHoleTimer(uint32_t taskId);
+    void OnKvIdleTimeout(uint32_t taskId);
+    void OnKvHoleTimeout(uint32_t taskId);
+    void KvReread(uint32_t taskId);
     void StartKvPush(uint32_t taskId);
     void PumpKvPush(uint32_t taskId);
     bool EnqueueKvFrame(Ptr<UbPort> port, uint32_t dstNode, uint8_t vl, const UbKvHeader& kv,
@@ -175,9 +202,17 @@ private:
     Ptr<UbPort> FirstUbPort() const;
     std::map<uint32_t, KvPushTask> m_kvPushTasks;                          // ASU side
     std::map<std::pair<uint32_t, uint32_t>, int64_t> m_kvPushCredits;      // (peer, vl) -> bytes
-    std::map<uint32_t, uint64_t> m_kvRxBytes;                              // NPU side
-    std::map<uint32_t, uint64_t> m_kvRxExpected;
+    std::map<uint32_t, KvRxTask> m_kvRxTasks;
     std::set<uint32_t> m_kvCompleted;
+    std::map<uint32_t, Time> m_kvQpLastData;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint8_t>, uint32_t> m_kvQpns;
+    uint32_t m_kvNextQpn{1};
+    Time m_kvCnpInterval{MicroSeconds(50)};
+    Time m_kvRetransmitTimeout{MilliSeconds(1)};
+    Time m_kvRequestTimeout{MilliSeconds(5)};
+    Time m_kvHoleTimeout{MicroSeconds(100)};
+    bool m_kvRereadWholeTail{true};
+    uint32_t m_kvMaxRetransmits{100};
 
     Ptr<Node> m_node;              // 当前节点
 

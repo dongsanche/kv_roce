@@ -830,32 +830,130 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
     {
     case KvOpcode::KV_READ_REQ:
     {
-                KvPushTask push;
+        // Every request the 1825 doorbelled reserves receive buffer there until exactly its
+        // length has crossed the 1825, so a request is never dropped here: one that arrives
+        // while a read of the task is in progress runs after it.
+        const auto running = m_kvPushTasks.find(taskId);
+        if (running != m_kvPushTasks.end())
+        {
+            running->second.rereads.emplace(kv.GetOffset(), kv.GetLength(), inPort);
+            break;
+        }
+        KvPushTask push;
         push.taskId = taskId;
         push.dstNode = sourceNodeId;
         push.vl = kv.GetVl();
         push.remaining = kv.GetLength();
-        push.offset = 0;
+        push.offset = kv.GetOffset();
         push.ubPort = inPort;
+        push.qpn = kv.GetQpn();
+        push.wqeLength = kv.GetLength();
         m_kvPushTasks[taskId] = push;
-        Ptr<UbSsd> ssd = GetUbSsd();
-        if (ssd != nullptr)
+        ChargeKvCredit(push.qpn, taskId);
+        break;
+    }
+    case KvOpcode::KV_CQE:
+    {
+        KvQpCredit& qp = m_kvQps[kv.GetQpn()];
+        qp.limit = kv.GetKvAddr();
+        const auto charged = m_kvTaskCharged.find(taskId);
+        if (charged != m_kvTaskCharged.end())
         {
-            ssd->SubmitRead(taskId,
-                            kv.GetLength(),
-                            MakeCallback(&UbController::StartKvPush, this, taskId),
-                            true);
+            qp.inflight = qp.inflight >= charged->second ? qp.inflight - charged->second : 0;
+            m_kvTaskCharged.erase(charged);
         }
-        else
-        {
-            Simulator::Schedule(MicroSeconds(50), &UbController::StartKvPush, this, taskId);
-        }
+        DrainKvCredit(kv.GetQpn());
         break;
     }
     case KvOpcode::KV_CREDIT:
         break; // not produced any more: a doorbell authorises the whole WQE
     default:
         break;
+    }
+}
+
+bool
+UbController::KvCcEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue cc;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_CC", cc) && cc.Get();
+    }();
+    return enabled;
+}
+
+void
+UbController::ChargeKvCredit(uint32_t qpn, uint32_t taskId)
+{
+    const auto taskIt = m_kvPushTasks.find(taskId);
+    if (taskIt == m_kvPushTasks.end())
+    {
+        return;
+    }
+    if (!KvCcEnabled() || m_kvTaskCharged.count(taskId) != 0)
+    {
+        SubmitKvRead(taskId);
+        return;
+    }
+    KvQpCredit& qp = m_kvQps[qpn];
+    if (qp.limit == 0)
+    {
+        qp.limit = 2 * taskIt->second.wqeLength;
+    }
+    if (qp.inflight + taskIt->second.wqeLength > qp.limit)
+    {
+        qp.waiting.push(taskId);
+        return;
+    }
+    qp.inflight += taskIt->second.wqeLength;
+    m_kvTaskCharged[taskId] = taskIt->second.wqeLength;
+    SubmitKvRead(taskId);
+}
+
+void
+UbController::DrainKvCredit(uint32_t qpn)
+{
+    KvQpCredit& qp = m_kvQps[qpn];
+    while (!qp.waiting.empty())
+    {
+        const uint32_t taskId = qp.waiting.front();
+        const auto taskIt = m_kvPushTasks.find(taskId);
+        if (taskIt == m_kvPushTasks.end())
+        {
+            qp.waiting.pop();
+            continue;
+        }
+        const uint64_t length = taskIt->second.wqeLength;
+        if (qp.inflight + length > qp.limit)
+        {
+            break;
+        }
+        qp.inflight += length;
+        m_kvTaskCharged[taskId] = length;
+        qp.waiting.pop();
+        SubmitKvRead(taskId);
+    }
+}
+
+void
+UbController::SubmitKvRead(uint32_t taskId)
+{
+    const auto it = m_kvPushTasks.find(taskId);
+    if (it == m_kvPushTasks.end())
+    {
+        return;
+    }
+    Ptr<UbSsd> ssd = GetUbSsd();
+    if (ssd != nullptr)
+    {
+        ssd->SubmitRead(taskId,
+                        it->second.remaining,
+                        MakeCallback(&UbController::StartKvPush, this, taskId),
+                        true);
+    }
+    else
+    {
+        Simulator::Schedule(MicroSeconds(50), &UbController::StartKvPush, this, taskId);
     }
 }
 
@@ -905,6 +1003,7 @@ UbController::PumpKvPush(uint32_t taskId)
         kv.SetTaskId(taskId);
         kv.SetOffset(push.offset);
         kv.SetSeq(push.offset / 4096);
+        kv.SetQpn(push.qpn);
         Ptr<Packet> packet = Create<Packet>(frameBytes);
         packet->AddHeader(kv);
         UbCna16NetworkHeader cnaHeader;
@@ -925,13 +1024,14 @@ UbController::PumpKvPush(uint32_t taskId)
             Simulator::Schedule(MicroSeconds(1), &UbController::PumpKvPush, this, taskId);
             return;
         }
-                push.offset += frameBytes;
+        push.offset += frameBytes;
         push.remaining -= frameBytes;
     }
     UbKvHeader done;
     done.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_DONE));
     done.SetVl(push.vl);
     done.SetTaskId(taskId);
+    done.SetQpn(push.qpn);
     Ptr<Packet> packet = Create<Packet>(0);
     packet->AddHeader(done);
     UbCna16NetworkHeader cnaHeader;
@@ -948,7 +1048,18 @@ UbController::PumpKvPush(uint32_t taskId)
                                 RoutingType::PER_FLOW_SHORTEST_PATHS,
                                 UbDatalinkHeaderConfig::PACKET_CNA16);
     service->SendRawFrame(packet, port->GetIfIndex(), push.vl);
-    m_kvPushTasks.erase(it);
+    if (push.rereads.empty())
+    {
+        m_kvPushTasks.erase(it);
+    }
+    else
+    {
+        push.offset = std::get<0>(push.rereads.front());
+        push.remaining = std::get<1>(push.rereads.front());
+        push.ubPort = std::get<2>(push.rereads.front());
+        push.rereads.pop();
+        SubmitKvRead(taskId);
+    }
 }
 
 } // namespace ns3

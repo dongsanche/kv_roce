@@ -471,6 +471,8 @@ enum class KvOpcode : uint8_t {
     KV_DATA = 1,     // ASU -> NPU: 4KB push frame {offset, length, taskId}
     KV_CREDIT = 2,   // 1825 -> ASU: push credit in bytes (returned per forwarded data)
     KV_DONE = 3,     // ASU -> NPU: whole WQE pushed {taskId}
+    KV_CNP = 4,      // NPU -> 1825: ECN echo {qpn}; the 1825 consumes it (scheme 1 credit decrease)
+    KV_CQE = 5,      // NPU -> ASU via 1825: WQE complete {taskId, qpn, length, kvAddr = QP credit}
 };
 constexpr uint8_t UB_CTPH_NLP_COMPACT_TAH = 0x0;
 constexpr uint8_t UB_CTPH_NLP_UPI32_EID128_TAH = 0x1;

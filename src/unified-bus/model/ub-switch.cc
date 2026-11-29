@@ -793,12 +793,6 @@ UbSwitch::HandleKvPacket(Ptr<UbPort> port, Ptr<Packet> packet)
     }
     const uint32_t dstNodeId = utils::Cna16ToNodeId(cnaHeader.GetDcna());
     Ptr<Node> node = GetObject<Node>();
-    {
-        const uint32_t dbgNode = node != nullptr ? node->GetId() : 999999;
-        if (dbgNode <= 3)
-        {
-        }
-    }
 
     // Local delivery FIRST: device nodes carry no routing table, so a frame addressed to
     // this node must never go through route resolution. Hand the frame (datalink/CNA
@@ -811,7 +805,10 @@ UbSwitch::HandleKvPacket(Ptr<UbPort> port, Ptr<Packet> packet)
             Ptr<UbApp> app = DynamicCast<UbApp>(node->GetApplication(i));
             if (app != nullptr)
             {
-                app->HandleKvFrame(view, utils::Cna16ToNodeId(cnaHeader.GetScna()), inPort);
+                app->HandleKvFrame(view,
+                                   utils::Cna16ToNodeId(cnaHeader.GetScna()),
+                                   inPort,
+                                   cnaHeader.GetFecn() != 0);
                 return;
             }
         }
@@ -823,9 +820,12 @@ UbSwitch::HandleKvPacket(Ptr<UbPort> port, Ptr<Packet> packet)
         return;
     }
 
-    // Route by the destination node (same key style as the LDST bypass path).
-    RoutingKey rtKey;
+    // Route by {source, destination, VL}: every frame of one QP (request, CNP, CQE) then
+    // takes the same path, so the 1825 that doorbelled a WQE also sees its CQE.
+    RoutingKey rtKey{};
+    rtKey.sip = utils::NodeIdToIp(utils::Cna16ToNodeId(cnaHeader.GetScna())).Get();
     rtKey.dip = utils::NodeIdToIp(dstNodeId).Get();
+    rtKey.priority = dlHeader.GetPacketVL();
     bool selectedShortestPath = false;
     const int outPort =
         m_routingProcess->GetOutPortAfterFailure(rtKey, selectedShortestPath, inPort, false);
@@ -841,7 +841,14 @@ UbSwitch::HandleKvPacket(Ptr<UbPort> port, Ptr<Packet> packet)
         return;
     }
 
-    SendPacket(packet, inPort, static_cast<uint32_t>(outPort), dlHeader.GetPacketVL());
+    const uint8_t vl = dlHeader.GetPacketVL();
+    if (GetFlowControlTypeForPort(inPort) != FcType::NONE &&
+        !m_queueManager->CheckInPortSpace(inPort, vl, packet->GetSize()))
+    {
+        utils::UbUtils::RecordRuntimePacketDrop("ingress buffer full");
+        return;
+    }
+    SendPacket(packet, inPort, static_cast<uint32_t>(outPort), vl);
 }
 
 /**

@@ -239,6 +239,10 @@ public:
     {
     }
 
+    virtual void OnPfcResume(uint32_t portId, uint8_t vl)
+    {
+    }
+
 protected:
     UbPacketType_t GetPacketType(Ptr<Packet> packet);
 

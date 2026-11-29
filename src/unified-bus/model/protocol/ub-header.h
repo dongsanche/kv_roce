@@ -1346,6 +1346,7 @@ class UbKvHeader : public Header
     void SetKvAddr(uint64_t kvAddr);
     void SetOffset(uint32_t offset);
     void SetSeq(uint32_t seq);
+    void SetQpn(uint32_t qpn);
     uint8_t GetOpcode() const;
     uint8_t GetVl() const;
     uint32_t GetLength() const;
@@ -1353,6 +1354,7 @@ class UbKvHeader : public Header
     uint64_t GetKvAddr() const;
     uint32_t GetOffset() const;
     uint32_t GetSeq() const;
+    uint32_t GetQpn() const;
 
   private:
     uint8_t m_opcode{0};
@@ -1362,6 +1364,7 @@ class UbKvHeader : public Header
     uint64_t m_kvAddr{0};
     uint32_t m_offset{0};
     uint32_t m_seq{0};
+    uint32_t m_qpn{0};
 };
 
 } // namespace ns3

@@ -48,6 +48,17 @@ default ns3::UbSwitch::VlScheduler "{vl_scheduler}"
 # bus union, and its headroom absorbs the transient ASU initial-credit burst.
 default ns3::UbDpu::UbFlowControl "CBFC"
 default ns3::UbDpu::RoceFlowControl "PFC_DYNAMIC"
+default ns3::UbDpu::HonorRocePfcPause "{gw_honor_pfc}"
+default ns3::UbApp::KvRetransmitTimeout "{kv_rto}"
+default ns3::UbApp::KvRequestTimeout "{kv_request_timeout}"
+default ns3::UbApp::KvHoleTimeout "{kv_hole_timeout}"
+default ns3::UbApp::KvRereadWholeTail "{kv_reread_whole_tail}"
+default ns3::UbApp::KvMaxRetransmits "{kv_max_retrans}"
+default ns3::UbApp::KvCnpInterval "{kv_cnp_interval}"
+default ns3::UbDpu::KvInitCreditBytes "{kv_init_credit}"
+default ns3::UbDpu::KvMaxCreditBytes "{kv_max_credit}"
+default ns3::UbDpu::KvCreditAiBytes "{kv_credit_ai}"
+default ns3::UbDpu::KvCreditMdFactor "{kv_credit_md}"
 # DPU CC role: TRANSPARENT (pure forwarder, rate control lives on the ASU CTP CC) or RP
 # (the DPU is the RoCE reaction point, paces its RoCE-side egress and backpressures the ASU).
 default ns3::UbDpu::CcRole "{dpu_role}"
@@ -120,6 +131,7 @@ global UB_UNION_STATIC_INGRESS_MAP "{union_static_map}"
 # Per-WQE 1825 pull: token-gated WQE starts + unbound 1815e-side CBFC credit.
 global UB_PULL_MODE "{pull_mode}"
 global UB_KV_PUSH_MODE "{kv_push_mode}"
+global UB_KV_CC "{kv_cc}"
 default ns3::UbDpu::PullMode "{pull_mode}"
 # Union-only DCQCN thresholds: applied only to CBFC bus switches (the union on the UB side);
 # RoCE (PFC) switches keep the ns3::UbSwitchDcqcn defaults above.
@@ -394,6 +406,42 @@ def main(argv):
                    help="request/data protocol: 'urma' = existing CTP READ transaction model; "
                         "'push' = UB-top KV-push protocol (one READ request per WQE, ASU "
                         "actively pushes data, 1825 push credits)")
+    p.add_argument("--gw-honor-pfc", action="store_true",
+                   help="1825 throttles a VL's RoCE egress while the RoCE switch PFC-pauses it "
+                        "and restarts on the resume frame (default off: the 1825 keeps sending "
+                        "at its own pace on a received pause)")
+    p.add_argument("--kv-rto", default="1ms",
+                   help="KV-push fallback loss detection: the rest of an incomplete task is "
+                        "re-read when no data of it arrived for this long")
+    p.add_argument("--kv-request-timeout", default="5ms",
+                   help="KV-push fallback for a task of which nothing has been received yet "
+                        "(first bytes wait in the 1825 request queue, the SSD and the fabric)")
+    p.add_argument("--kv-hole-timeout", default="100us",
+                   help="KV-push: grace period before a hole (a frame seen beyond the contiguous "
+                        "prefix, or the WQE-done marker) is re-read")
+    p.add_argument("--kv-reread-holes", action="store_true",
+                   help="KV-push re-read scope: re-read one hole at a time (only up to the first "
+                        "frame already received beyond the contiguous prefix) instead of the "
+                        "default whole tail")
+    p.add_argument("--kv-cc", action="store_true",
+                   help="KV-push congestion scheme 1: the NPU echoes CNPs for FECN-marked data, "
+                        "the 1825 turns them into a per-QP byte credit carried on the CQE, and "
+                        "the 1815e starts a WQE only while the QP's outstanding WQEs fit in it")
+    p.add_argument("--kv-init-credit", default="0",
+                   help="scheme 1 credit a QP starts with, e.g. '4MB'; 0 = twice its first WQE")
+    p.add_argument("--kv-max-credit", default="16MB",
+                   help="scheme 1 upper bound of a QP's credit after additive increase")
+    p.add_argument("--kv-credit-ai", default="128KB",
+                   help="scheme 1 bytes added to every QP's credit per 1825 update interval "
+                        "(RpUpdateInterval) while no CNP arrives")
+    p.add_argument("--kv-credit-md", default="0.5",
+                   help="scheme 1 fraction of a QP's credit removed by each CNP (never below "
+                        "one WQE of that QP)")
+    p.add_argument("--kv-cnp-interval", default="50us",
+                   help="scheme 1 minimum interval between the CNPs the NPU sends for one QP")
+    p.add_argument("--kv-max-retrans", type=int, default=100,
+                   help="KV-push: consecutive re-reads of one task without any progress before "
+                        "the requester stops retrying")
     p.add_argument("--pull-mode", action="store_true",
                    help="per-WQE 1825 pull: the 1825 grants CTP_PULL tokens to ASUs (one WQE "
                         "per token, re-issued once the granted WQE's data fully crosses the "
@@ -600,6 +648,18 @@ def main(argv):
                                                   union_static_map=args.union_static_map,
                                                   pull_mode="true" if args.pull_mode else "false",
                                                   kv_push_mode="true" if args.kv_proto == "push" else "false",
+                                                  gw_honor_pfc="true" if args.gw_honor_pfc else "false",
+                                                  kv_rto=args.kv_rto,
+                                                  kv_request_timeout=args.kv_request_timeout,
+                                                  kv_hole_timeout=args.kv_hole_timeout,
+                                                  kv_reread_whole_tail="false" if args.kv_reread_holes else "true",
+                                                  kv_max_retrans=args.kv_max_retrans,
+                                                  kv_cc="true" if args.kv_cc else "false",
+                                                  kv_init_credit=parse_bytes(args.kv_init_credit),
+                                                  kv_max_credit=parse_bytes(args.kv_max_credit),
+                                                  kv_credit_ai=parse_bytes(args.kv_credit_ai),
+                                                  kv_credit_md=args.kv_credit_md,
+                                                  kv_cnp_interval=args.kv_cnp_interval,
                                                   ssd_read_latency=args.ssd_read_latency,
                                                   ssd_write_latency=args.ssd_write_latency,
                                                   ssd_bandwidth=scale_bandwidth(args.ssd_bandwidth,

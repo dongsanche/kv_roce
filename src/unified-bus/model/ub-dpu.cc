@@ -46,7 +46,15 @@ UbDpu::GetTypeId()
                           MakeEnumChecker(FcType::NONE, "NONE",
                                           FcType::PFC_FIXED, "PFC_FIXED",
                                           FcType::PFC_DYNAMIC, "PFC_DYNAMIC",
-                                          FcType::PFC_DYNAMIC_PAPER, "PFC_DYNAMIC_PAPER"))
+                                           FcType::PFC_DYNAMIC_PAPER, "PFC_DYNAMIC_PAPER"))
+            .AddAttribute("HonorRocePfcPause",
+                           "When true, a VL's RoCE egress is held while the RoCE switch "
+                           "PFC-pauses it and restarts on the resume frame. When false (the "
+                           "real 1825 behavior) the 1825 keeps sending at its own pace and "
+                           "never throttles on a received pause.",
+                           BooleanValue(false),
+                           MakeBooleanAccessor(&UbDpu::m_honorRocePfcPause),
+                           MakeBooleanChecker())
             .AddAttribute("CcRole",
                           "Congestion-control role of the DPU: TRANSPARENT (pure forwarder) or "
                           "RP (RoCE reaction point that rate-limits data toward the RoCE side).",
@@ -84,6 +92,30 @@ UbDpu::GetTypeId()
                           UintegerValue(16 * 1024 * 1024),
                           MakeUintegerAccessor(&UbDpu::m_kvRxBuffersBytes),
                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvInitCreditBytes",
+                           "KV-push scheme 1: credit a QP starts with at the 1825 (bytes). 0 = "
+                           "twice the QP's first WQE, so a new QP may have two WQEs outstanding.",
+                           UintegerValue(0),
+                           MakeUintegerAccessor(&UbDpu::m_kvInitCreditBytes),
+                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvMaxCreditBytes",
+                           "KV-push scheme 1: upper bound of a QP's credit after additive "
+                           "increase (bytes).",
+                           UintegerValue(16 * 1024 * 1024),
+                           MakeUintegerAccessor(&UbDpu::m_kvMaxCreditBytes),
+                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvCreditAiBytes",
+                           "KV-push scheme 1: bytes added to every QP's credit per "
+                           "RpUpdateInterval while no CNP arrives.",
+                           UintegerValue(128 * 1024),
+                           MakeUintegerAccessor(&UbDpu::m_kvCreditAiBytes),
+                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvCreditMdFactor",
+                           "KV-push scheme 1: fraction of a QP's credit removed by each CNP. "
+                           "The credit never drops below one WQE of that QP.",
+                           DoubleValue(0.5),
+                           MakeDoubleAccessor(&UbDpu::m_kvCreditMdFactor),
+                           MakeDoubleChecker<double>(0.0, 1.0))
             .AddAttribute("PullWindowBytes",
                           "Pull mode: per-flow in-flight window (bytes). Doorbells pause while "
                           "arrived-minus-forwarded data PLUS the response bytes promised by "
@@ -477,6 +509,19 @@ UbDpu::OnPfcPause(uint32_t portId, uint8_t vl)
     RecomputeAllocation();
 }
 
+void
+UbDpu::OnPfcResume(uint32_t portId, uint8_t vl)
+{
+    TrySendKv(vl);
+    for (auto& entry : m_flowStates)
+    {
+        if (entry.first.vl == vl && entry.second.roceOutPort == portId)
+        {
+            TrySendQp(entry.first);
+        }
+    }
+}
+
 bool
 UbDpu::DirectForwardCtpDataPacket(Ptr<Packet> packet,
                                   const ParsedCtpHeaders& headers,
@@ -786,6 +831,11 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
 
     if (IsRoceSide(inPort))
     {
+        if (kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_CNP) ||
+            kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_CQE))
+        {
+            return !KvCcEnabled() || HandleKvCcFrame(packet, outPort);
+        }
         // NPU -> ASU request: enters the 1825's PER-VL request queue; doorbelled when the
         // per-VL receive buffer can absorb the whole WQE (see TryKvDoorbell).
         if (kvHeader.GetOpcode() != static_cast<uint8_t>(KvOpcode::KV_READ_REQ))
@@ -793,12 +843,24 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
             return false;
         }
         KvVlState& st = m_kvVl[vl];
+        const uint32_t taskId = kvHeader.GetTaskId();
+        if (KvCcEnabled() && m_kvCompletedTasks.count(taskId) != 0)
+        {
+            return true; // a re-read that outlived its WQE: the CQE has already released the credit
+        }
+        for (std::queue<PendingPacket> scan = st.requests; !scan.empty(); scan.pop())
+        {
+            if (scan.front().kvTaskId == taskId)
+            {
+                return true;
+            }
+        }
         if (st.requests.size() >= m_pullRequestQueueCap)
         {
             utils::UbUtils::RecordRuntimePacketDrop("1825 KV request queue full");
             return true;
         }
-        st.requests.push(PendingPacket{packet, outPort});
+        st.requests.push(PendingPacket{packet, outPort, taskId});
         TryKvDoorbell(vl);
         return true;
     }
@@ -810,7 +872,7 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
             kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_DONE))
         {
             KvVlState& st = m_kvVl[vl];
-            st.pending.push(PendingPacket{packet, outPort});
+            st.pending.push(PendingPacket{packet, outPort, kvHeader.GetTaskId()});
             TrySendKv(vl);
             if (!m_retryEvent.IsPending())
             {
@@ -823,6 +885,112 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
     return false;
 }
 
+bool
+UbDpu::HandleKvCcFrame(Ptr<Packet> packet, uint32_t outPort)
+{
+    UbDatalinkPacketHeader dlHeader;
+    UbCna16NetworkHeader cnaHeader;
+    UbKvHeader kvHeader;
+    packet->RemoveHeader(dlHeader);
+    packet->RemoveHeader(cnaHeader);
+    packet->RemoveHeader(kvHeader);
+
+    KvQpCredit& credit = m_kvQpCredit[kvHeader.GetQpn()];
+    if (credit.wqeLength == 0)
+    {
+        if (kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_CNP))
+        {
+            return true;
+        }
+        credit.wqeLength = kvHeader.GetLength();
+        credit.credit = KvInitCredit(credit.wqeLength);
+        credit.delivered = credit.credit;
+    }
+    if (!m_kvCcEvent.IsPending())
+    {
+        m_kvCcEvent = Simulator::Schedule(m_rpUpdateInterval, &UbDpu::RecomputeKvCredit, this);
+    }
+    if (kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_CNP))
+    {
+        const uint64_t reduced =
+            static_cast<uint64_t>(static_cast<double>(credit.credit) * (1.0 - m_kvCreditMdFactor));
+        credit.credit = reduced > credit.wqeLength ? reduced : credit.wqeLength;
+        return true;
+    }
+    const auto task = credit.tasks.find(kvHeader.GetTaskId());
+    if (task != credit.tasks.end())
+    {
+        credit.outstanding = credit.outstanding >= task->second ? credit.outstanding - task->second
+                                                               : 0;
+        credit.tasks.erase(task);
+    }
+    m_kvCompletedTasks.insert(kvHeader.GetTaskId());
+    for (auto& vl : m_kvVl)
+    {
+        std::queue<PendingPacket> kept;
+        for (std::queue<PendingPacket> scan = vl.second.requests; !scan.empty(); scan.pop())
+        {
+            if (scan.front().kvTaskId != kvHeader.GetTaskId())
+            {
+                kept.push(scan.front());
+            }
+        }
+        vl.second.requests.swap(kept);
+    }
+    credit.delivered = credit.credit;
+    kvHeader.SetKvAddr(credit.credit);
+    packet->AddHeader(kvHeader);
+    packet->AddHeader(cnaHeader);
+    packet->AddHeader(dlHeader);
+    Ptr<UbPort> outDev = DynamicCast<UbPort>(GetObject<Node>()->GetDevice(outPort));
+    if (outDev == nullptr ||
+        !outDev->EnqueueToEgress(std::make_tuple(outPort, dlHeader.GetPacketVL(), packet)))
+    {
+        utils::UbUtils::RecordRuntimePacketDrop("1825 KV CQE egress full");
+    }
+    else
+    {
+        outDev->TriggerTransmit();
+    }
+    return true;
+}
+
+bool
+UbDpu::KvCcEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue cc;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_CC", cc) && cc.Get();
+    }();
+    return enabled;
+}
+
+uint64_t
+UbDpu::KvInitCredit(uint64_t wqeLength) const
+{
+    const uint64_t ceiling = std::max(m_kvMaxCreditBytes, wqeLength);
+    const uint64_t init = m_kvInitCreditBytes > 0 ? m_kvInitCreditBytes : 2 * wqeLength;
+    return std::min(init, ceiling);
+}
+
+void
+UbDpu::RecomputeKvCredit()
+{
+    for (auto& entry : m_kvQpCredit)
+    {
+        entry.second.credit =
+            std::min(m_kvMaxCreditBytes, entry.second.credit + m_kvCreditAiBytes);
+    }
+    for (auto& entry : m_kvVl)
+    {
+        if (!entry.second.requests.empty())
+        {
+            TryKvDoorbell(entry.first);
+        }
+    }
+    m_kvCcEvent = Simulator::Schedule(m_rpUpdateInterval, &UbDpu::RecomputeKvCredit, this);
+}
+
 void
 UbDpu::TryKvDoorbell(uint8_t vl)
 {
@@ -832,14 +1000,10 @@ UbDpu::TryKvDoorbell(uint8_t vl)
     {
         return;
     }
-    // Doorbell == permission to push the WHOLE request (no mid-WQE pacing), so a request is
-    // released only when the per-VL receive buffer can absorb its full length. The reserved
-    // accounting turns the buffer into the backlog bound: the union is never asked to carry
-    // what this gateway cannot hold, and several WQEs may be in flight only as the buffer
-    // allows (concurrency = buffer / WQE size).
-    while (!st.requests.empty())
+    const bool cc = KvCcEnabled();
+    for (size_t left = st.requests.size(); left > 0 && !st.requests.empty(); --left)
     {
-        const PendingPacket& front = st.requests.front();
+        const PendingPacket front = st.requests.front();
         Ptr<Packet> peek = front.packet->Copy();
         UbDatalinkPacketHeader dl;
         UbCna16NetworkHeader cna;
@@ -852,6 +1016,35 @@ UbDpu::TryKvDoorbell(uint8_t vl)
         {
             break; // would overflow the receive buffer: wait for the RoCE side to drain
         }
+        KvQpCredit* credit = nullptr;
+        bool alreadyDoorbelled = false;
+        if (cc)
+        {
+            credit = &m_kvQpCredit[kv.GetQpn()];
+            if (credit->wqeLength == 0)
+            {
+                credit->wqeLength = length;
+                credit->credit = KvInitCredit(length);
+                credit->delivered = credit->credit;
+            }
+            if (!m_kvCcEvent.IsPending())
+            {
+                m_kvCcEvent =
+                    Simulator::Schedule(m_rpUpdateInterval, &UbDpu::RecomputeKvCredit, this);
+            }
+            alreadyDoorbelled = credit->tasks.count(kv.GetTaskId()) != 0;
+            if (m_kvCompletedTasks.count(kv.GetTaskId()) != 0)
+            {
+                st.requests.pop();
+                continue;
+            }
+            if (!alreadyDoorbelled && credit->outstanding + length > credit->delivered)
+            {
+                st.requests.pop();
+                st.requests.push(front); // held by this QP's credit: the queue stays FIFO otherwise
+                continue;
+            }
+        }
         const uint32_t ubPort = front.inPortId;
         Ptr<UbPort> outDev = DynamicCast<UbPort>(node->GetDevice(ubPort));
         if (outDev == nullptr ||
@@ -861,6 +1054,11 @@ UbDpu::TryKvDoorbell(uint8_t vl)
         }
         outDev->TriggerTransmit();
         st.reservedBytes += length;
+        if (cc && !alreadyDoorbelled)
+        {
+            credit->outstanding += length;
+            credit->tasks[kv.GetTaskId()] = length;
+        }
         st.requests.pop();
     }
 }
@@ -874,7 +1072,6 @@ UbDpu::TrySendKv(uint8_t vl)
     {
         return;
     }
-    Ptr<UbPort> lastSent = nullptr;
     while (!st.pending.empty())
     {
         const PendingPacket& front = st.pending.front();
@@ -896,16 +1093,12 @@ UbDpu::TrySendKv(uint8_t vl)
         {
             break;
         }
+        outDevice->TriggerTransmit();
         // Forwarded to the RoCE wire: release the reservation (a WQE forwards exactly its
         // own length over its lifetime, so the DONE marker only saturates the accounting).
         const uint64_t size = front.packet->GetSize();
         st.reservedBytes = st.reservedBytes > size ? st.reservedBytes - size : 0;
         st.pending.pop();
-        lastSent = outDevice;
-    }
-    if (lastSent != nullptr)
-    {
-        lastSent->TriggerTransmit();
     }
     // Reservation released: the request queue may now fit the next whole WQE.
     TryKvDoorbell(vl);
@@ -929,6 +1122,10 @@ UbDpu::RetryHeldFlows()
 bool
 UbDpu::IsRoceVlPaused(uint32_t portId, uint8_t vl) const
 {
+    if (!m_honorRocePfcPause)
+    {
+        return false;
+    }
     Ptr<Node> node = GetObject<Node>();
     if (node == nullptr)
     {
@@ -964,6 +1161,7 @@ UbDpu::DoDispose()
 {
     m_allocEvent.Cancel();
     m_retryEvent.Cancel();
+    m_kvCcEvent.Cancel();
     m_flowStates.clear();
     m_portSides.clear();
     UbSwitch::DoDispose();

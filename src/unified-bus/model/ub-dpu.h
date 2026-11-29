@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 #include <queue>
 #include <vector>
 
@@ -65,6 +66,7 @@ class UbDpu : public UbSwitch
                               uint32_t outPort,
                               Time* pacingDelay) override;
     void OnPfcPause(uint32_t portId, uint8_t vl) override;
+    void OnPfcResume(uint32_t portId, uint8_t vl) override;
     bool DirectForwardCtpDataPacket(Ptr<Packet> packet,
                                     const ParsedCtpHeaders& headers,
                                     uint32_t inPort,
@@ -97,6 +99,7 @@ class UbDpu : public UbSwitch
     {
         Ptr<Packet> packet;
         uint32_t inPortId{0};
+        uint32_t kvTaskId{0};
     };
 
     struct DpuFlowState
@@ -150,7 +153,22 @@ class UbDpu : public UbSwitch
         uint64_t reservedBytes{0};
     };
     std::map<uint8_t, KvVlState> m_kvVl;
+    struct KvQpCredit
+    {
+        uint64_t credit{0};
+        uint64_t delivered{0};
+        uint64_t wqeLength{0};
+        uint64_t outstanding{0};
+        std::map<uint32_t, uint64_t> tasks;
+    };
+    std::map<uint32_t, KvQpCredit> m_kvQpCredit;
+    std::set<uint32_t> m_kvCompletedTasks;
+    EventId m_kvCcEvent;
 
+    bool HandleKvCcFrame(Ptr<Packet> packet, uint32_t outPort);
+    static bool KvCcEnabled();
+    uint64_t KvInitCredit(uint64_t wqeLength) const;
+    void RecomputeKvCredit();
     bool DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPort) override;
     void TryKvDoorbell(uint8_t vl);
     void TrySendKv(uint8_t vl);
@@ -168,6 +186,11 @@ class UbDpu : public UbSwitch
     uint32_t m_pullRequestQueueCap{4096};
     bool m_rpPushEnabled{false};
     bool m_rpPfcFeedbackEnabled{true};
+    bool m_honorRocePfcPause{false};
+    uint64_t m_kvInitCreditBytes{0};
+    uint64_t m_kvMaxCreditBytes{16 * 1024 * 1024};
+    uint64_t m_kvCreditAiBytes{128 * 1024};
+    double m_kvCreditMdFactor{0.5};
     bool m_rpCqeFallbackEnabled{false};
     DataRate m_rpLineRate{"400Gbps"};
     DataRate m_rpInitialRate{"400Gbps"};

@@ -20,11 +20,11 @@ class UbRuleRoutingTable;
 
 struct RoutingKey
 {
-    uint32_t sip;
-    uint32_t dip;
-    uint16_t sport;
-    uint16_t dport;
-    uint8_t priority;
+    uint32_t sip{0};
+    uint32_t dip{0};
+    uint16_t sport{0};
+    uint16_t dport{0};
+    uint8_t priority{0};
     RoutingType routingType{RoutingType::PER_FLOW_SHORTEST_PATHS};
 };
 

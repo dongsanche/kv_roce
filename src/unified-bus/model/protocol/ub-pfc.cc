@@ -285,6 +285,8 @@ bool UbPfc::UpdatePfcStatus(Ptr<Packet> p)
             ret = true;
             if (sw != nullptr && oldCredit > 0 && port->m_credits[index] == 0) {
                 sw->OnPfcPause(m_portId, static_cast<uint8_t>(index));
+            } else if (sw != nullptr && oldCredit == 0 && port->m_credits[index] > 0) {
+                sw->OnPfcResume(m_portId, static_cast<uint8_t>(index));
             }
         }
     }
