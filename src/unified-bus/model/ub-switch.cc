@@ -800,6 +800,17 @@ UbSwitch::HandleKvPacket(Ptr<UbPort> port, Ptr<Packet> packet)
     // to the controller (the responder/ASU runs only the controller).
     if (node != nullptr && dstNodeId == node->GetId())
     {
+        // Sink: the frame is handed to the local receiver synchronously, so its receive
+        // credit goes back now (same as the CTP/LDST sinks).
+        if (IsPortCbfc(inPort))
+        {
+            port->GetFlowControl()->OnIngressEnqueued(MakeIngressFlowControlEventContext(
+                packet,
+                nullptr,
+                inPort,
+                inPort,
+                dlHeader.GetPacketVL()));
+        }
         for (uint32_t i = 0; i < node->GetNApplications(); ++i)
         {
             Ptr<UbApp> app = DynamicCast<UbApp>(node->GetApplication(i));
@@ -820,12 +831,17 @@ UbSwitch::HandleKvPacket(Ptr<UbPort> port, Ptr<Packet> packet)
         return;
     }
 
-    // Route by {source, destination, VL}: every frame of one QP (request, CNP, CQE) then
-    // takes the same path, so the 1825 that doorbelled a WQE also sees its CQE.
+    // Route by {source, destination, destination port, VL}: every frame of one QP (request,
+    // CNP, CQE) then takes the same path, so the 1825 that doorbelled a WQE also sees its CQE.
+    // A requester that names the ASU port it wants to be served from gets the gateway that
+    // port sits behind, instead of a hash over all of the ASU's ports.
     RoutingKey rtKey{};
     rtKey.sip = utils::NodeIdToIp(utils::Cna16ToNodeId(cnaHeader.GetScna())).Get();
-    rtKey.dip = utils::NodeIdToIp(dstNodeId).Get();
+    rtKey.dip = kvHeader.GetDstPort() == 0xFFFF
+                     ? utils::NodeIdToIp(dstNodeId).Get()
+                     : utils::NodeIdToIp(dstNodeId, kvHeader.GetDstPort()).Get();
     rtKey.priority = dlHeader.GetPacketVL();
+    rtKey.sport = static_cast<uint16_t>(kvHeader.GetQpn()); // like RoCE: the QP picks the path
     bool selectedShortestPath = false;
     const int outPort =
         m_routingProcess->GetOutPortAfterFailure(rtKey, selectedShortestPath, inPort, false);

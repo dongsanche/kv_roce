@@ -11,7 +11,9 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 #include <queue>
+#include <array>
 #include <vector>
 
 namespace ns3 {
@@ -100,6 +102,14 @@ class UbDpu : public UbSwitch
         Ptr<Packet> packet;
         uint32_t inPortId{0};
         uint32_t kvTaskId{0};
+        uint32_t srcPort{0};
+        uint32_t kvQpn{0};
+        uint32_t kvNpu{0}; // requester node: a QP is (requester, QPN), QPNs are per-requester
+        uint32_t kvRocePort{0};
+        uint64_t kvLength{0};
+        uint32_t srcNode{0}; // data frames: the ASU that pushed them
+        uint64_t kvBytes{0}; // data frames: payload bytes
+        uint32_t kvAsu{0};   // READ_REQ: the 1815e the request goes to
     };
 
     struct DpuFlowState
@@ -138,7 +148,8 @@ class UbDpu : public UbSwitch
     /**
      * @brief Per-VL state of the KV-push protocol on the 1825 (the user-defined model).
      *
-     * requests: the 1825's per-VL request queue (NPU read/write requests, FIFO).
+     * requests: the 1825's per-VL request queue (NPU read/write requests): one FIFO per QP,
+     *           served round-robin, one WQE per QP per turn.
      * pending : the per-VL receive buffer -- doorbelled data that has arrived but not yet
      *           reached the RoCE wire.
      * reserved: bytes of doorbelled-but-not-yet-forwarded WQEs. A request is doorbelled only
@@ -148,30 +159,90 @@ class UbDpu : public UbSwitch
      */
     struct KvVlState
     {
-        std::queue<PendingPacket> requests; // {packet, UB egress port toward the ASU}
-        std::queue<PendingPacket> pending;  // {packet, RoCE egress port toward the NPU}
+        struct KvQpQueue
+        {
+            std::deque<PendingPacket> fifo; // {packet, UB egress port toward the ASU}
+        };
+        std::map<uint32_t, KvQpQueue> requests; // QPN -> its WQEs
+        uint32_t queuedRequests{0};
+        uint32_t lastServedQpn{0};
+        size_t purgedCompleted{0};
+        std::map<uint32_t, std::queue<PendingPacket>> pending; // RoCE egress port -> {packet, ...}
         uint64_t reservedBytes{0};
     };
     std::map<uint8_t, KvVlState> m_kvVl;
+    // Scheme 1: what the 1825 keeps per QP to size the QP's credit at the 1815e.
     struct KvQpCredit
     {
-        uint64_t credit{0};
-        uint64_t delivered{0};
-        uint64_t wqeLength{0};
-        uint64_t outstanding{0};
-        std::map<uint32_t, uint64_t> tasks;
+        bool known{false};               // a WQE of this QP was doorbelled
+        uint32_t asu{0};                 // the 1815e serving this QP
+        uint32_t asuPort{0};             // UB port toward it
+        uint64_t wqeLength{0};           // longest WQE seen: the floor of the credit
+        std::array<uint64_t, 8> window{}; // bytes forwarded to the RoCE side per window slice
+        Time windowStart{0};             // start of the oldest slice
+        Time lastCnp{0};
+        uint64_t credit{0};  // the QP's credit the 1825 computed (its current word to the 1815e)
+        bool creditChanged{false}; // a new word not yet carried to the 1815e
+        uint64_t recent{0};  // bytes forwarded in the window (active QPs of a lane are counted by it)
+        uint32_t lanePort{0}; // the RoCE port this QP's data leaves on
+        uint8_t laneVl{0};
     };
-    std::map<uint32_t, KvQpCredit> m_kvQpCredit;
+    static constexpr size_t KV_WINDOW_SLICES = 8;
+    std::map<uint64_t, KvQpCredit> m_kvQpCredit;        // (requester, QPN) -> scheme 1 state
+    // Global big-IO credit the 1825 grants an 1815e: the bytes it recently forwarded for that
+    // 1815e (what the RoCE side actually took) held for KvCreditTime.
+    struct KvAsuCredit
+    {
+        std::array<uint64_t, 8> window{};
+        Time windowStart{0};
+        uint32_t asuPort{0};
+        uint64_t credit{0};
+    };
+    std::map<uint32_t, KvAsuCredit> m_kvAsuCredit; // 1815e node -> state
+    bool m_kvGlobalCreditDynamic{false};
+    std::map<uint64_t, uint32_t> m_kvQpRocePort;        // (requester, QPN) -> RoCE egress port
+    static uint64_t KvQpKey(uint32_t npu, uint32_t qpn);
+    uint64_t KvCreditKey(uint32_t npu, uint32_t qpn);
     std::set<uint32_t> m_kvCompletedTasks;
-    EventId m_kvCcEvent;
 
     bool HandleKvCcFrame(Ptr<Packet> packet, uint32_t outPort);
     static bool KvCcEnabled();
-    uint64_t KvInitCredit(uint64_t wqeLength) const;
-    void RecomputeKvCredit();
+    static bool KvPfcBpEnabled();
+    static bool KvAsuQueueEnabled();
+    // Request queue: tell an 1815e the new size of one of its credits (qpn = UB_KV_CREDIT_NODE
+    // for requester's node credit, UB_KV_CREDIT_GLOBAL for its global big-IO credit, a real QPN
+    // for that QP's credit).
+    // The 1825's completion of one 4KB RDMA (RC) message, returned to the 1815e; carries the
+    // QP's credit when it changed since the previous one.
+    void SendRcCqe(uint32_t ubPort,
+                   uint8_t vl,
+                   uint32_t asuNode,
+                   uint32_t requester,
+                   uint32_t qpn,
+                   bool withCredit,
+                   uint64_t credit);
+    void RecomputeKvQpCredit();
+    static void KvWindowAdd(std::array<uint64_t, KV_WINDOW_SLICES>& window,
+                           Time& windowStart,
+                           uint64_t bytes,
+                           Time windowLength);
+    static uint64_t KvWindowSum(std::array<uint64_t, KV_WINDOW_SLICES>& window,
+                               Time& windowStart,
+                               Time windowLength);
+    void RecomputeKvQpCreditIncast();
+    void KvCountForwarded(KvQpCredit& qp, uint64_t bytes);
+    uint64_t KvRecentForwarded(KvQpCredit& qp);
+    uint32_t KvQpRocePort(uint32_t qpn,
+                          uint32_t asuNode,
+                          uint32_t npuNode,
+                          uint8_t vl,
+                          uint32_t ubPort);
     bool DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPort) override;
     void TryKvDoorbell(uint8_t vl);
     void TrySendKv(uint8_t vl);
+    void OnEgressQueueDrained(Ptr<UbPort> port) override;
+    bool ForwardKvFrame(uint32_t portId, uint8_t vl);
+    std::map<uint32_t, uint8_t> m_roceRrVl; // RoCE port -> last VL served by the egress round robin
     bool IsRoceVlPaused(uint32_t portId, uint8_t vl) const;
     void TrySendQp(const DpuFlowKey& key);
     void RetryHeldFlows();
@@ -187,10 +258,39 @@ class UbDpu : public UbSwitch
     bool m_rpPushEnabled{false};
     bool m_rpPfcFeedbackEnabled{true};
     bool m_honorRocePfcPause{false};
-    uint64_t m_kvInitCreditBytes{0};
-    uint64_t m_kvMaxCreditBytes{16 * 1024 * 1024};
-    uint64_t m_kvCreditAiBytes{128 * 1024};
-    double m_kvCreditMdFactor{0.5};
+    Time m_kvCnpWindow{MicroSeconds(400)};
+    uint64_t m_roceEgressBytes{2 * 4140};
+    double m_kvCnpFactor{1.0};
+    Time m_kvGrowQuiet{MicroSeconds(50)};
+    uint32_t m_kvCnpFloorWqes{1};
+    uint64_t m_kvQpCreditCapBytes{2 * 1024 * 1024};
+    uint64_t m_kvCreditGrowBytes{128 * 1024};
+    bool m_kvCreditPerQp{true};
+    bool m_kvCreditIncast{false}; // credit = fair share of the sink rate x credit time
+    // Dynamic lane pacing: each sink's cap is split over the lanes that have backlog, with the
+    // port's rate as the budget; the cap halves on a PFC pause of that sink and grows back.
+    bool m_kvLanePaceDynamic{false};
+    std::map<uint8_t, uint64_t> m_kvSinkCapBps;              // VL (sink) -> current cap, bit/s
+    std::map<uint8_t, Time> m_kvSinkLastPause;               // VL -> last PAUSE from the switch
+    std::map<std::pair<uint32_t, uint8_t>, uint64_t> m_kvLaneRate; // (port, VL) -> current lane rate
+    uint64_t m_kvSinkCapInitBps{100ull * 1000 * 1000 * 1000}; // sink rate / gateways
+    uint64_t m_kvSinkCapMaxBps{200ull * 1000 * 1000 * 1000};  // sink rate
+    uint64_t m_kvSinkCapStepBps{5ull * 1000 * 1000 * 1000};    // + per tick when quiet
+    uint64_t m_kvLanePortBps{400ull * 1000 * 1000 * 1000};    // one 1825 RoCE port
+    void RecomputeKvLaneRates();
+    // RoCE egress pacing per (port, VL) lane: a token bucket refilled lazily by elapsed time.
+    struct KvLanePacer
+    {
+        double tokens{0};
+        Time last{0};
+    };
+    std::map<std::pair<uint32_t, uint8_t>, KvLanePacer> m_kvLanePacer;
+    std::map<uint8_t, EventId> m_kvPaceEvent;
+    bool KvLaneToken(uint32_t port, uint8_t vl, uint32_t bytes);
+    uint64_t m_kvLaneRateBps{0};        // 0 = uncapped (work-conserving)
+    uint64_t m_kvLaneBurstBytes{32 * 1024};
+    uint64_t m_kvLaneShareBps{50ull * 1000 * 1000 * 1000}; // sink rate / lanes per sink (200G / 4)
+    Time m_kvCreditTime{MicroSeconds(600)};
     bool m_rpCqeFallbackEnabled{false};
     DataRate m_rpLineRate{"400Gbps"};
     DataRate m_rpInitialRate{"400Gbps"};

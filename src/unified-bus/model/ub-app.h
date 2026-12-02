@@ -5,6 +5,7 @@
 #include <vector>
 #include <set>
 #include <map>
+#include <deque>
 #include <tuple>
 #include "ns3/application.h"
 #include "ns3/event-id.h"
@@ -40,7 +41,7 @@ public:
      * @brief KV-push protocol frame sink (called by the switch for locally-addressed frames).
      *
      * Roles are implicit: at the ASU a KV_READ_REQ triggers the SSD read and the active push;
-     * at the NPU KV_DATA/KV_DONE complete the task; KV_CREDIT refills the per-flow push credit.
+     * at the NPU KV_DATA/KV_DONE complete the task (KV_CREDIT is consumed by the 1815e).
      */
     void HandleKvFrame(Ptr<Packet> frame,
                        uint32_t sourceNodeId,
@@ -130,6 +131,9 @@ private:
     TracedCallback<uint32_t, uint32_t> m_traceComputeTaskCompletesNotify;
     TracedCallback<uint32_t, uint32_t, uint32_t> m_traceWqeTaskStartsNotify;
     TracedCallback<uint32_t, uint32_t, uint32_t> m_traceWqeTaskCompletesNotify;
+    TracedCallback<uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t>
+        m_traceKvTaskCompletesNotify;
+    TracedCallback<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> m_traceKvTaskRereadNotify;
 
     void MemTaskStartsNotify(uint32_t nodeId, uint32_t taskId);
     void MemTaskCompletesNotify(uint32_t nodeId, uint32_t taskId);
@@ -138,6 +142,17 @@ private:
     void ComputeTaskCompletesNotify(uint32_t nodeId, uint32_t taskId);
     void WqeTaskStartsNotify(uint32_t nodeId, uint32_t jettyNum, uint32_t taskId);
     void WqeTaskCompletesNotify(uint32_t nodeId, uint32_t jettyNum, uint32_t taskId);
+    void KvTaskCompletesNotify(uint32_t nodeId,
+                               uint32_t taskId,
+                               uint32_t qpn,
+                               uint32_t bytes,
+                               uint64_t startPs,
+                               uint32_t rereads);
+    void KvTaskRereadNotify(uint32_t nodeId,
+                            uint32_t taskId,
+                            uint32_t qpn,
+                            uint32_t fromSeq,
+                            uint32_t endSeq);
     void WriteNotifyTaskStarts(uint32_t nodeId, uint32_t jettyNum, uint32_t baseTaskId);
     void WriteNotifyTaskCompletes(uint32_t nodeId, uint32_t jettyNum, uint32_t baseTaskId);
 
@@ -182,6 +197,9 @@ private:
         std::set<uint32_t> outOfOrder;
         uint32_t qpn{0};
         Time lastCnpTime{0};
+        uint64_t startPs{0};
+        uint32_t rereads{0};
+        uint16_t dstPort{0xFFFF};
     };
     static uint32_t KvTotalSeq(const KvRxTask& rx);
     static bool KvCcEnabled();
@@ -189,6 +207,8 @@ private:
     void SendKvCnp(uint32_t taskId);
     void SendKvCqe(uint32_t taskId);
     void SendKvReadRequest(const UbTrafficGen::RuntimeTask& task);
+    void QueueKvReadRequest(const UbTrafficGen::RuntimeTask& task);
+    void PumpKvSendQueues();
     void SendKvReadRange(uint32_t taskId, uint32_t endSeq);
     void ArmKvIdleTimer(uint32_t taskId);
     void ArmKvHoleTimer(uint32_t taskId);
@@ -205,9 +225,25 @@ private:
     std::map<uint32_t, KvRxTask> m_kvRxTasks;
     std::set<uint32_t> m_kvCompleted;
     std::map<uint32_t, Time> m_kvQpLastData;
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint8_t>, uint32_t> m_kvQpns;
+    // KV reads of one (destination ASU port, priority) group spread over KvQpsPerPort QPs; a
+    // request goes to the QP of the group with the fewest bytes in flight, so small IOs end up
+    // on QPs no big IO occupies.
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint8_t>, std::vector<uint32_t>> m_kvQpns;
+    std::map<uint32_t, uint64_t> m_kvQpInflight; // QPN -> bytes in flight
+    std::map<uint32_t, uint64_t> m_kvQpTaskBytes; // task -> bytes charged to its QP
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint8_t>, uint32_t> m_kvQpRr;
+    // KV read requests are issued the way a NIC serves its send queues: one queue per QP group
+    // (destination ASU port, priority); the groups of a VL are served round robin, one request
+    // per group per turn, and the VLs in strict priority (lowest VL first).
+    std::map<uint8_t, std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint8_t>,
+                              std::deque<UbTrafficGen::RuntimeTask>>> m_kvSendQueues;
+    std::map<uint8_t, std::tuple<uint32_t, uint32_t, uint32_t, uint8_t>> m_kvLastServedGroup;
+    EventId m_kvSendEvent;
     uint32_t m_kvNextQpn{1};
+    uint32_t m_kvQpsPerPort{1};
+    uint32_t m_kvBatchCount{1};
     Time m_kvCnpInterval{MicroSeconds(50)};
+    bool m_kvReReadEnabled{true};
     Time m_kvRetransmitTimeout{MilliSeconds(1)};
     Time m_kvRequestTimeout{MilliSeconds(5)};
     Time m_kvHoleTimeout{MicroSeconds(100)};

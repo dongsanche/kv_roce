@@ -1853,6 +1853,41 @@ UbUtils::IsFlowControlTraceEnabled()
 }
 
 bool
+UbUtils::IsSsdTraceEnabled()
+{
+    if (!IsTraceEnabled())
+    {
+        return false;
+    }
+    BooleanValue enabled;
+    return GlobalValue::GetValueByNameFailSafe("UB_SSD_TRACE_ENABLE", enabled) && enabled.Get();
+}
+
+void
+UbUtils::SsdServiceNotify(uint32_t nodeId,
+                          uint32_t ssd,
+                          uint64_t bytes,
+                          uint64_t sojournPs,
+                          uint32_t depth,
+                          uint32_t task)
+{
+    if (trace_path.empty() || !IsSsdTraceEnabled())
+    {
+        return;
+    }
+    string fileName = trace_path + "runlog/SsdTrace_node_" + to_string(nodeId) + ".csv";
+    AppendCsvRow(fileName,
+                 "time_ps,event,ssd,bytes,sojourn_ps,depth,task",
+                 CsvRow({std::to_string(Simulator::Now().GetPicoSeconds()),
+                         "SSD_SERVED",
+                         std::to_string(ssd),
+                         std::to_string(bytes),
+                         std::to_string(sojournPs),
+                         std::to_string(depth),
+                         std::to_string(task)}));
+}
+
+bool
 UbUtils::IsCcDisabledForNode(uint32_t nodeId)
 {
     // Parsed once on first use: the GlobalValue is set during config load, before any
@@ -2328,6 +2363,53 @@ UbUtils::AppendCsvRow(const std::string& fileName,
     }
 
     AppendTraceLine(sink, row);
+}
+
+void
+UbUtils::KvTaskCompletesNotify(uint32_t nodeId,
+                               uint32_t taskId,
+                               uint32_t qpn,
+                               uint32_t bytes,
+                               uint64_t startPs,
+                               uint32_t rereads)
+{
+    if (trace_path.empty())
+    {
+        return;
+    }
+    const string fileName = trace_path + "runlog/KvIoTrace_node_" + to_string(nodeId) + ".csv";
+    AppendCsvRow(fileName,
+                 "time_ps,event,task_id,qpn,bytes,start_ps,rereads",
+                 CsvRow({std::to_string(Simulator::Now().GetPicoSeconds()),
+                         "KV IO Completes",
+                         std::to_string(taskId),
+                         std::to_string(qpn),
+                         std::to_string(bytes),
+                         std::to_string(startPs),
+                         std::to_string(rereads)}));
+}
+
+void
+UbUtils::KvTaskRereadNotify(uint32_t nodeId,
+                            uint32_t taskId,
+                            uint32_t qpn,
+                            uint32_t fromSeq,
+                            uint32_t endSeq)
+{
+    if (trace_path.empty())
+    {
+        return;
+    }
+    const string fileName = trace_path + "runlog/KvIoTrace_node_" + to_string(nodeId) + ".csv";
+    AppendCsvRow(fileName,
+                 "time_ps,event,task_id,qpn,bytes,start_ps,rereads",
+                 CsvRow({std::to_string(Simulator::Now().GetPicoSeconds()),
+                         "KV IO Reread",
+                         std::to_string(taskId),
+                         std::to_string(qpn),
+                         std::to_string((endSeq - fromSeq) * 4096),
+                         std::to_string(fromSeq),
+                         ""}));
 }
 
 void
@@ -3884,10 +3966,11 @@ UbUtils::CreateTopo(const string& filename)
     (void)CreateTopo(filename, Time(0), 1);
 }
 
-UbUtils::LinkDelayOffsetStats
-UbUtils::CreateTopo(const string& filename, Time offsetWindow, uint32_t offsetSeed)
+namespace {
+
+std::vector<UbStructuredLinkConfig> LoadTopologyLinks(const std::string& filename)
 {
-    PrintTimestamp("[setup] Load " + DisplayFilename(filename));
+    UbUtils::Get()->PrintTimestamp("[setup] Load " + DisplayFilename(filename));
     ifstream file(filename);
     if (!file.is_open())
         NS_ASSERT_MSG(0, "Can not open File: " << filename);
@@ -3924,7 +4007,15 @@ UbUtils::CreateTopo(const string& filename, Time offsetWindow, uint32_t offsetSe
         links.push_back(UbStructuredLinkConfig{node1, port1, node2, port2, bandwidth, delay});
     }
     file.close();
-    return CreateTopo(links, offsetWindow, offsetSeed);
+    return links;
+}
+
+} // namespace
+
+UbUtils::LinkDelayOffsetStats
+UbUtils::CreateTopo(const string& filename, Time offsetWindow, uint32_t offsetSeed)
+{
+    return CreateTopo(LoadTopologyLinks(filename), offsetWindow, offsetSeed);
 }
 
 UbUtils::LinkDelayOffsetStats
@@ -4076,13 +4167,80 @@ void UbUtils::CreateNode(const string &filename)
             nodeEle.flowControlStr,
         });
     }
-    CreateNode(nodes);
+    // Node creation may need the links (e.g. which union ports face a 1825); the topology file
+    // sits next to the node file.
+    const std::string suffix = "node.csv";
+    std::vector<UbStructuredLinkConfig> links;
+    if (filename.size() >= suffix.size() &&
+        filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) == 0)
+    {
+        const std::string topoFile =
+            filename.substr(0, filename.size() - suffix.size()) + "topology.csv";
+        if (ifstream(topoFile).good())
+        {
+            links = LoadTopologyLinks(topoFile);
+        }
+    }
+    CreateNode(nodes, links);
 }
 
 void
 UbUtils::CreateNode(const std::vector<UbStructuredNodeConfig>& nodes)
 {
+    CreateNode(nodes, {});
+}
+
+void
+UbUtils::CreateNode(const std::vector<UbStructuredNodeConfig>& nodes,
+                    const std::vector<UbStructuredLinkConfig>& links)
+{
     const uint32_t firstNodeId = NodeList::GetNNodes();
+    // PFC backpressure mode: a union port facing a 1825 carries, per VL, an even share of that
+    // 1825's per-VL receive buffer as its transmit credit (the sender-side CBFC credit stands
+    // for the receiver's buffer), so a paused 1825 fills up to its buffer before the credit
+    // chain stops the union and then the 1815e.
+    std::map<uint32_t, const UbStructuredNodeConfig*> nodeById;
+    for (const auto& n : nodes)
+    {
+        nodeById.emplace(n.nodeId, &n);
+    }
+    const auto isUnion = [&nodeById](uint32_t nodeId) {
+        const auto it = nodeById.find(nodeId);
+        return it != nodeById.end() && it->second->nodeType == "SWITCH" &&
+               it->second->flowControl.rfind("PFC", 0) != 0;
+    };
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> dpuFacingPort; // (union, port) -> 1825
+    uint64_t kvRxBuf = 0;
+    BooleanValue kvPfcBpGlobal;
+    const bool kvPfcBp =
+        GlobalValue::GetValueByNameFailSafe("UB_KV_PFC_BP", kvPfcBpGlobal) && kvPfcBpGlobal.Get();
+    if (kvPfcBp)
+    {
+        for (const auto& link : links)
+        {
+            const auto dpu = nodeById.find(link.node1);
+            const auto dpu2 = nodeById.find(link.node2);
+            if (dpu != nodeById.end() && dpu->second->nodeType == "DPU" && isUnion(link.node2))
+            {
+                dpuFacingPort[{link.node2, link.port2}] = link.node1;
+            }
+            if (dpu2 != nodeById.end() && dpu2->second->nodeType == "DPU" && isUnion(link.node1))
+            {
+                dpuFacingPort[{link.node1, link.port1}] = link.node2;
+            }
+        }
+        const TypeId dpuTid = UbDpu::GetTypeId();
+        for (uint32_t i = 0; i < dpuTid.GetAttributeN(); ++i)
+        {
+            const TypeId::AttributeInformation info = dpuTid.GetAttribute(i);
+            if (info.name == "KvRxBuffersBytes")
+            {
+                const auto* value =
+                    dynamic_cast<const UintegerValue*>(PeekPointer(info.initialValue));
+                kvRxBuf = value != nullptr ? value->Get() : 0;
+            }
+        }
+    }
     for (std::size_t index = 0; index < nodes.size(); ++index)
     {
         const auto& nodeConfig = nodes[index];
@@ -4124,6 +4282,24 @@ UbUtils::CreateNode(const std::vector<UbStructuredNodeConfig>& nodes)
             Ptr<UbPort> port = CreateObject<UbPort>();
             port->SetAddress(Mac48Address::Allocate());
             node->AddDevice(port);
+            const auto facing = dpuFacingPort.find({nodeConfig.nodeId, portId});
+            if (facing != dpuFacingPort.end())
+            {
+                const UbStructuredNodeConfig& dpu = *nodeById[facing->second];
+                const uint32_t ubPorts = dpu.portCount - dpu.rocePortCount;
+                UintegerValue flit;
+                UintegerValue flitsPerCell;
+                port->GetAttributeFailSafe("CbfcFlitLenByte", flit);
+                port->GetAttributeFailSafe("CbfcFlitsPerCell", flitsPerCell);
+                const uint64_t cellBytes = flit.Get() * flitsPerCell.Get();
+                const uint64_t cells =
+                    ubPorts > 0 && cellBytes > 0
+                        ? std::min<uint64_t>(kvRxBuf / ubPorts / cellBytes,
+                                             std::numeric_limits<int32_t>::max())
+                        : 0;
+                port->SetAttributeFailSafe("CbfcInitCreditCell",
+                                           IntegerValue(static_cast<int32_t>(cells)));
+            }
             // Pull/KV-push modes: neither the 1815e nor the union is a credit-granting
             // flow-control endpoint in the real architecture. Unbind transmit credit on
             // (a) DEVICE ports -- the 1815e carries no credit (the 1825's pull window binds),
@@ -4138,11 +4314,14 @@ UbUtils::CreateNode(const std::vector<UbStructuredNodeConfig>& nodes)
             {
                 BooleanValue pullMode;
                 BooleanValue kvPushMode;
+                BooleanValue kvPfcBp;
                 const bool unbindCredit =
-                    (GlobalValue::GetValueByNameFailSafe("UB_PULL_MODE", pullMode) &&
-                     pullMode.Get()) ||
-                    (GlobalValue::GetValueByNameFailSafe("UB_KV_PUSH_MODE", kvPushMode) &&
-                     kvPushMode.Get());
+                    ((GlobalValue::GetValueByNameFailSafe("UB_PULL_MODE", pullMode) &&
+                      pullMode.Get()) ||
+                     (GlobalValue::GetValueByNameFailSafe("UB_KV_PUSH_MODE", kvPushMode) &&
+                      kvPushMode.Get())) &&
+                    !(GlobalValue::GetValueByNameFailSafe("UB_KV_PFC_BP", kvPfcBp) &&
+                      kvPfcBp.Get());
                 if (unbindCredit)
                 {
                     port->SetAttributeFailSafe(
@@ -4183,7 +4362,10 @@ UbUtils::CreateNode(const std::vector<UbStructuredNodeConfig>& nodes)
                  pullMode.Get()) ||
                 (GlobalValue::GetValueByNameFailSafe("UB_KV_PUSH_MODE", kvPushMode) &&
                  kvPushMode.Get());
-            if (noFc)
+            BooleanValue kvPfcBp;
+            const bool keepFc =
+                GlobalValue::GetValueByNameFailSafe("UB_KV_PFC_BP", kvPfcBp) && kvPfcBp.Get();
+            if (noFc && !keepFc)
             {
                 sw->SetAttribute("FlowControl", StringValue("NONE"));
             }
@@ -4634,7 +4816,7 @@ UbUtils::InstallStructuredTopology(const UbStructuredTopologyConfig& config,
                     "structured topology installation requires an empty NodeList");
     NS_ABORT_MSG_IF(config.nodes.empty(), "structured topology must contain at least one node");
     PrintTimestamp("[setup] Install structured topology and routing");
-    CreateNode(config.nodes);
+    CreateNode(config.nodes, config.links);
     const LinkDelayOffsetStats offsetStats = CreateTopo(config.links, offsetWindow, offsetSeed);
     if (config.tableNextHopIndex != nullptr)
     {
@@ -5343,6 +5525,9 @@ void UbUtils::ClientTraceConnect(int srcNode)
     client->TraceConnectWithoutContext("ComputeTaskCompletesNotify", MakeCallback(DagComputeTaskCompletesNotify));
     client->TraceConnectWithoutContext("WqeTaskStartsNotify", MakeCallback(DagWqeTaskStartsNotify));
     client->TraceConnectWithoutContext("WqeTaskCompletesNotify", MakeCallback(DagWqeTaskCompletesNotify));
+    client->TraceConnectWithoutContext("KvTaskCompletesNotify",
+                                       MakeCallback(KvTaskCompletesNotify));
+    client->TraceConnectWithoutContext("KvTaskRereadNotify", MakeCallback(KvTaskRereadNotify));
 }
 
 bool UbUtils::QueryAttributeInfo(int argc, char *argv[])

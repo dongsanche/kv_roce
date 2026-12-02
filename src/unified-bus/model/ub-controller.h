@@ -8,6 +8,8 @@
 #include <map>
 #include <queue>
 #include <tuple>
+#include <limits>
+#include <utility>
 #include <unordered_map>
 #include "ub-datatype.h"
 #include "ns3/callback.h"
@@ -58,23 +60,74 @@ public:
         std::queue<std::tuple<uint32_t, uint64_t, uint32_t>> rereads;
         uint32_t qpn{0};
         uint64_t wqeLength{0};
+        uint32_t readsLeft{0}; // 4KB SSD reads of this IO still outstanding
+        uint32_t ioIndex{0};  // this IO's index in the request's batch
+        uint32_t ioCount{1};  // IOs in the request's batch
     };
-    struct KvQpCredit
+    struct KvReq
     {
-        uint64_t limit{0};
-        uint64_t inflight{0};
-        std::queue<uint32_t> waiting;
+        uint32_t taskId{0};
+        uint32_t client{0}; // requester node
+        uint32_t port{0};   // ASU port the request arrived on (its data leaves on it)
+        uint8_t vl{0};
+        uint64_t length{0};
+        uint32_t offset{0};
+        uint32_t qpn{0};
+        bool nodeCharged{false}; // big IO on the global chain: it already holds its node credit
+        uint32_t ioIndex{0};
+        uint32_t ioCount{1};
+    };
+    // Request queue: where a request waits for credit.
+    enum KvChainGranularity
+    {
+        KV_CHAIN_NODE = 0, // one chain per requester node
+        KV_CHAIN_QP = 1,   // one chain per (requester, QPN)
+    };
+    // Request queue: one credit and one chain (first in, first out) per chain (node or QP). An
+    // IO takes its whole length from the credit when it starts and gives it back per 4KB as its
+    // unit reads finish; the 1825 may resize the credit.
+    struct KvChain
+    {
+        int64_t total{-1};       // credit size (bytes); -1 = the configured default is not applied yet
+        int64_t free{0};         // part of it no running IO holds
+        std::deque<KvReq> chain; // small IOs short of this credit; big IOs short of this or the global credit
     };
     static bool KvCcEnabled();
-    void ChargeKvCredit(uint32_t qpn, uint32_t taskId);
-    void DrainKvCredit(uint32_t qpn);
-    void SubmitKvRead(uint32_t taskId);
-    void StartKvPush(uint32_t taskId);
-    void PumpKvPush(uint32_t taskId);
+    static bool KvAsuQueueEnabled();
+    static uint64_t KvQpKey(uint32_t requester, uint32_t qpn);
+    uint64_t KvChainKey(uint32_t requester, uint32_t qpn);
+    int64_t& KvBigFree();
+    int64_t& KvChainFree(uint64_t key);
+    void KvEnqueue(const KvReq& req);
+    void KvStartRead(const KvReq& req);
+    void KvReturnCredit(const KvPushTask& push, uint64_t bytes);
+    void KvDequeue();
+    void OnKvCredit(uint32_t requester, uint32_t qpn, uint64_t total);
+    void KvQueueCheck();
+    void KvScheduleCheck();
+    void SubmitKvRead(uint64_t taskKey);
+    void OnKvReadUnit(uint64_t taskKey);
+    void StartKvPush(uint64_t taskKey);
+    void ApplyEgressIoBurst();
+    void PumpKvPush(uint64_t taskKey);
     Ptr<UbPort> FirstKvUbPort() const;
-    std::map<uint32_t, KvPushTask> m_kvPushTasks;
-    std::map<uint32_t, KvQpCredit> m_kvQps;
-    std::map<uint32_t, uint64_t> m_kvTaskCharged;
+    static uint64_t KvTaskKey(uint32_t taskId, uint32_t ioIndex);
+    std::map<uint64_t, KvPushTask> m_kvPushTasks; // (taskId, IO index in its batch)
+    std::map<uint32_t, uint32_t> m_kvBatchLeft;    // taskId -> IOs of the batch not yet pushed
+    std::map<uint64_t, KvChain> m_kvChains; // requester node, or (requester, QPN) with scheme 1
+    std::deque<KvReq> m_kvBigQ;           // big IOs holding their node credit, waiting for the global credit
+    int64_t m_kvBigTotal{-1};             // global big-IO credit size; -1 = the configured default is not applied yet
+    int64_t m_kvBigFree{0};               // part of it no running big IO holds
+    std::map<uint32_t, int64_t> m_kvBigPerGateway; // 1825 node -> the global credit it granted
+    KvChainGranularity m_kvChainGranularity{KV_CHAIN_NODE};
+    EventId m_kvQueueEvent;
+    uint64_t m_kvBigIoThresholdBytes{32 * 1024};
+    uint64_t m_kvChainCreditBytes{2 * 1024 * 1024};
+    uint64_t m_kvBigCreditBytes{8 * 1024 * 1024};
+    uint64_t m_kvSsdReadUnitBytes{4096};
+    uint64_t m_kvEgressIoBurstBytes{2 * 1024 * 1024};
+    bool m_kvEgressIoBurstApplied{false};
+    Time m_kvQueueCheckInterval{MicroSeconds(10)};
 
     static TypeId GetTypeId();
 

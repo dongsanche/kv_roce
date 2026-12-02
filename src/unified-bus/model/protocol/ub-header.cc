@@ -795,7 +795,7 @@ UbKvHeader::Serialize(Buffer::Iterator start) const
 {
     start.WriteU8(m_opcode);
     start.WriteU8(m_vl);
-    start.WriteHtonU16(0);
+    start.WriteHtonU16(m_dstPort);
     start.WriteHtonU32(m_length);
     start.WriteHtonU32(m_taskId);
     start.WriteHtonU64(m_kvAddr);
@@ -809,7 +809,7 @@ UbKvHeader::Deserialize(Buffer::Iterator start)
 {
     m_opcode = start.ReadU8();
     m_vl = start.ReadU8();
-    (void)start.ReadNtohU16();
+    m_dstPort = start.ReadNtohU16();
     m_length = start.ReadNtohU32();
     m_taskId = start.ReadNtohU32();
     m_kvAddr = start.ReadNtohU64();
@@ -827,6 +827,7 @@ void UbKvHeader::SetKvAddr(uint64_t kvAddr) { m_kvAddr = kvAddr; }
 void UbKvHeader::SetOffset(uint32_t offset) { m_offset = offset; }
 void UbKvHeader::SetSeq(uint32_t seq) { m_seq = seq; }
 void UbKvHeader::SetQpn(uint32_t qpn) { m_qpn = qpn; }
+void UbKvHeader::SetDstPort(uint16_t dstPort) { m_dstPort = dstPort; }
 uint8_t UbKvHeader::GetOpcode() const { return m_opcode; }
 uint8_t UbKvHeader::GetVl() const { return m_vl; }
 uint32_t UbKvHeader::GetLength() const { return m_length; }
@@ -835,6 +836,7 @@ uint64_t UbKvHeader::GetKvAddr() const { return m_kvAddr; }
 uint32_t UbKvHeader::GetOffset() const { return m_offset; }
 uint32_t UbKvHeader::GetSeq() const { return m_seq; }
 uint32_t UbKvHeader::GetQpn() const { return m_qpn; }
+uint16_t UbKvHeader::GetDstPort() const { return m_dstPort; }
 
 UbCtpHeader::UbCtpHeader() = default;
 

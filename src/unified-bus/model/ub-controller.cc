@@ -34,7 +34,57 @@ TypeId UbController::GetTypeId()
                 "Delay between protocol completion and initiator application visibility.",
                 TimeValue(NanoSeconds(0)),
                 MakeTimeAccessor(&UbController::m_initiatorProtocolCompletionVisibilityDelay),
-                MakeTimeChecker(TimeStep(0)));
+                MakeTimeChecker(TimeStep(0)))
+            .AddAttribute("KvBigIoThresholdBytes",
+                           "1815e request queue: a request of at least this many bytes is a big IO: "
+                           "it needs its chain's credit and the global credit, and leaves its chain "
+                           "for the global chain when only the global credit is short. Smaller "
+                           "requests need its chain's credit only.",
+                           UintegerValue(128 * 1024),
+                           MakeUintegerAccessor(&UbController::m_kvBigIoThresholdBytes),
+                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvChainCreditBytes",
+                           "1815e request queue: size of the credit each chain starts with (bytes): "
+                           "one per requester node, or per QP with scheme 1. A request is read from "
+                           "the SSD only once its chain's credit covers it, and the credit comes "
+                           "back per 4KB as its data leaves the 1815e. Scheme 1 grows a shrunk "
+                           "credit back up to this size.",
+                           UintegerValue(2 * 1024 * 1024),
+                           MakeUintegerAccessor(&UbController::m_kvChainCreditBytes),
+                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvBigCreditBytes",
+                           "1815e request queue: size of the global credit all big IOs share on top "
+                           "of their chain's credit (bytes); it comes back as their data leaves the 1815e.",
+                           UintegerValue(8 * 1024 * 1024),
+                           MakeUintegerAccessor(&UbController::m_kvBigCreditBytes),
+                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvSsdReadUnitBytes",
+                           "1815e request queue: an IO is read from the SSD in units of this many "
+                           "bytes, all issued at once; the IO enters its VL queue once every unit "
+                           "is back.",
+                           UintegerValue(4096),
+                           MakeUintegerAccessor(&UbController::m_kvSsdReadUnitBytes),
+                           MakeUintegerChecker<uint64_t>(512, 1 << 20))
+            .AddAttribute("KvEgressIoBurstBytes",
+                           "1815e request queue: DWRR quantum of each VL on the 1815e's ports, "
+                           "bytes. One IO is served back to back before another VL gets the port "
+                           "as long as this covers it; 0 keeps the frame-level interleave.",
+                           UintegerValue(2 * 1024 * 1024),
+                           MakeUintegerAccessor(&UbController::m_kvEgressIoBurstBytes),
+                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvChainGranularity",
+                           "1815e request queue: one chain and one credit per requester node, or "
+                           "per (requester, QPN). Independent of whether the 1825 resizes credits.",
+                           EnumValue(KV_CHAIN_NODE),
+                           MakeEnumAccessor<KvChainGranularity>(&UbController::m_kvChainGranularity),
+                           MakeEnumChecker(KV_CHAIN_NODE, "NODE",
+                                           KV_CHAIN_QP, "QP"))
+            .AddAttribute("KvQueueCheckInterval",
+                           "1815e request queue: period of the thread that re-checks the chains for "
+                           "work the credit-update trigger could not start.",
+                           TimeValue(MicroSeconds(10)),
+                           MakeTimeAccessor(&UbController::m_kvQueueCheckInterval),
+                           MakeTimeChecker());
     return tid;
 }
 
@@ -68,6 +118,7 @@ void UbController::CreateUbTransaction()
 void UbController::CreateUbSsd()
 {
     m_ssd = CreateObject<UbSsd>();
+    m_ssd->SetNodeId(GetObject<Node>()->GetId());
 }
 
 Ptr<UbSsd> UbController::GetUbSsd()
@@ -92,6 +143,10 @@ UbController::~UbController()
 void
 UbController::DoDispose()
 {
+    m_kvQueueEvent.Cancel();
+    m_kvChains.clear();
+    m_kvBigQ.clear();
+    m_kvBatchLeft.clear();
     m_disposing = true;
     m_transportChannelManager->ForceDispose();
     std::vector<UbLifecycleResourceIdentity> groups;
@@ -833,6 +888,36 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
         // Every request the 1825 doorbelled reserves receive buffer there until exactly its
         // length has crossed the 1825, so a request is never dropped here: one that arrives
         // while a read of the task is in progress runs after it.
+        if (KvAsuQueueEnabled())
+        {
+            // The 1825 queues requests; here they wait for the 1825's credit and are read from
+            // the SSD only as that credit arrives.
+            // A request header names a batch of IOs; every IO of the batch hangs on the chain
+            // and takes credit on its own.
+            const uint32_t ioCount =
+                m_kvBatchLeft.count(taskId) == 0 ? std::max<uint32_t>(1, static_cast<uint32_t>(kv.GetKvAddr() >> 48)) : 0;
+            const uint64_t ioBytes = ioCount ? (kv.GetLength() + ioCount - 1) / ioCount : 0;
+            for (uint32_t io = 0; io < ioCount; ++io)
+            {
+                const uint64_t left = kv.GetLength() - io * ioBytes;
+                KvReq req;
+                req.taskId = taskId;
+                req.client = sourceNodeId;
+                req.port = inPort;
+                req.vl = kv.GetVl();
+                req.length = std::min(ioBytes, left);
+                req.offset = kv.GetOffset() + static_cast<uint32_t>(io * ioBytes);
+                req.qpn = kv.GetQpn();
+                req.ioIndex = io;
+                req.ioCount = ioCount;
+                KvEnqueue(req);
+            }
+            if (ioCount)
+            {
+                m_kvBatchLeft[taskId] = ioCount;
+            }
+            break;
+        }
         const auto running = m_kvPushTasks.find(taskId);
         if (running != m_kvPushTasks.end())
         {
@@ -848,25 +933,19 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
         push.ubPort = inPort;
         push.qpn = kv.GetQpn();
         push.wqeLength = kv.GetLength();
-        m_kvPushTasks[taskId] = push;
-        ChargeKvCredit(push.qpn, taskId);
+        m_kvPushTasks[KvTaskKey(taskId, 0)] = push;
+        SubmitKvRead(KvTaskKey(taskId, 0));
         break;
     }
     case KvOpcode::KV_CQE:
-    {
-        KvQpCredit& qp = m_kvQps[kv.GetQpn()];
-        qp.limit = kv.GetKvAddr();
-        const auto charged = m_kvTaskCharged.find(taskId);
-        if (charged != m_kvTaskCharged.end())
-        {
-            qp.inflight = qp.inflight >= charged->second ? qp.inflight - charged->second : 0;
-            m_kvTaskCharged.erase(charged);
-        }
-        DrainKvCredit(kv.GetQpn());
-        break;
-    }
+        break; // completions now travel from the 1815e to the requester
     case KvOpcode::KV_CREDIT:
-        break; // not produced any more: a doorbell authorises the whole WQE
+        // The 1825's completion of a 4KB RDMA message: resizes the QP's credit when it carries one.
+        if (KvAsuQueueEnabled() && kv.GetKvAddr() != 0)
+        {
+            OnKvCredit(kv.GetTaskId(), kv.GetQpn(), kv.GetLength());
+        }
+        break;
     default:
         break;
     }
@@ -882,94 +961,317 @@ UbController::KvCcEnabled()
     return enabled;
 }
 
-void
-UbController::ChargeKvCredit(uint32_t qpn, uint32_t taskId)
+uint64_t
+UbController::KvQpKey(uint32_t requester, uint32_t qpn)
 {
-    const auto taskIt = m_kvPushTasks.find(taskId);
-    if (taskIt == m_kvPushTasks.end())
+    return (static_cast<uint64_t>(requester) << 32) | qpn;
+}
+
+bool
+UbController::KvAsuQueueEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue q;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_ASU_QUEUE", q) && q.Get();
+    }();
+    return enabled;
+}
+
+int64_t&
+UbController::KvBigFree()
+{
+    if (m_kvBigTotal < 0)
     {
-        return;
+        m_kvBigTotal = static_cast<int64_t>(m_kvBigCreditBytes);
+        m_kvBigFree = m_kvBigTotal;
     }
-    if (!KvCcEnabled() || m_kvTaskCharged.count(taskId) != 0)
+    return m_kvBigFree;
+}
+
+uint64_t
+UbController::KvChainKey(uint32_t requester, uint32_t qpn)
+{
+    // Scheme 1 chains IOs per QP; otherwise every IO of a requester node shares one chain.
+    return m_kvChainGranularity == KV_CHAIN_QP ? KvQpKey(requester, qpn) : requester;
+}
+
+int64_t&
+UbController::KvChainFree(uint64_t key)
+{
+    KvChain& chain = m_kvChains[key];
+    if (chain.total < 0)
     {
-        SubmitKvRead(taskId);
-        return;
+        chain.total = static_cast<int64_t>(m_kvChainCreditBytes);
+        chain.free = chain.total;
     }
-    KvQpCredit& qp = m_kvQps[qpn];
-    if (qp.limit == 0)
-    {
-        qp.limit = 2 * taskIt->second.wqeLength;
-    }
-    if (qp.inflight + taskIt->second.wqeLength > qp.limit)
-    {
-        qp.waiting.push(taskId);
-        return;
-    }
-    qp.inflight += taskIt->second.wqeLength;
-    m_kvTaskCharged[taskId] = taskIt->second.wqeLength;
-    SubmitKvRead(taskId);
+    return chain.free;
 }
 
 void
-UbController::DrainKvCredit(uint32_t qpn)
+UbController::KvEnqueue(const KvReq& req)
 {
-    KvQpCredit& qp = m_kvQps[qpn];
-    while (!qp.waiting.empty())
+    const uint64_t key = KvChainKey(req.client, req.qpn);
+    int64_t& node = KvChainFree(key);
+    if (m_kvChains[key].total < static_cast<int64_t>(req.length))
     {
-        const uint32_t taskId = qp.waiting.front();
-        const auto taskIt = m_kvPushTasks.find(taskId);
-        if (taskIt == m_kvPushTasks.end())
+        // A chain's credit never stays below one WQE of an IO waiting on it.
+        node += static_cast<int64_t>(req.length) - m_kvChains[key].total;
+        m_kvChains[key].total = static_cast<int64_t>(req.length);
+    }
+    int64_t* big = req.length >= m_kvBigIoThresholdBytes ? &KvBigFree() : nullptr;
+    // Enough credit: charge it and read at once. A small IO needs its node's credit, a big IO
+    // that and the global credit.
+    if (node >= static_cast<int64_t>(req.length) &&
+        (big == nullptr || *big >= static_cast<int64_t>(req.length)))
+    {
+        node -= static_cast<int64_t>(req.length);
+        if (big != nullptr)
         {
-            qp.waiting.pop();
-            continue;
+            *big -= static_cast<int64_t>(req.length);
         }
-        const uint64_t length = taskIt->second.wqeLength;
-        if (qp.inflight + length > qp.limit)
-        {
-            break;
-        }
-        qp.inflight += length;
-        m_kvTaskCharged[taskId] = length;
-        qp.waiting.pop();
-        SubmitKvRead(taskId);
+        KvStartRead(req);
+        return;
+    }
+    // Otherwise it waits on its node's chain, uncharged.
+    m_kvChains[KvChainKey(req.client, req.qpn)].chain.push_back(req);
+    KvScheduleCheck();
+}
+
+void
+UbController::KvStartRead(const KvReq& req)
+{
+    KvPushTask push;
+    push.taskId = req.taskId;
+    push.dstNode = req.client;
+    push.vl = req.vl;
+    push.remaining = req.length;
+    push.offset = req.offset;
+    push.ubPort = req.port;
+    push.qpn = req.qpn;
+    push.wqeLength = req.length;
+    push.ioIndex = req.ioIndex;
+    push.ioCount = req.ioCount;
+    m_kvPushTasks[KvTaskKey(req.taskId, req.ioIndex)] = push;
+    ApplyEgressIoBurst();
+    SubmitKvRead(KvTaskKey(req.taskId, req.ioIndex));
+}
+
+uint64_t
+UbController::KvTaskKey(uint32_t taskId, uint32_t ioIndex)
+{
+    return (static_cast<uint64_t>(taskId) << 8) | ioIndex;
+}
+
+void
+UbController::ApplyEgressIoBurst()
+{
+    if (m_kvEgressIoBurstApplied || m_kvEgressIoBurstBytes == 0)
+    {
+        return;
+    }
+    m_kvEgressIoBurstApplied = true;
+    Ptr<UbSwitch> sw = GetObject<UbSwitch>();
+    Ptr<UbDwrrAllocator> allocator = sw != nullptr ? DynamicCast<UbDwrrAllocator>(sw->GetAllocator())
+                                                   : nullptr;
+    if (allocator == nullptr)
+    {
+        return; // strict priority already serves a VL until its queue is empty
+    }
+    const uint32_t vlNum = sw->GetVLNum();
+    for (uint32_t vl = 0; vl < vlNum; ++vl)
+    {
+        allocator->SetQuantum(vl, static_cast<uint32_t>(m_kvEgressIoBurstBytes));
     }
 }
 
 void
-UbController::SubmitKvRead(uint32_t taskId)
+UbController::KvDequeue()
 {
-    const auto it = m_kvPushTasks.find(taskId);
+    bool progress = true;
+    while (progress)
+    {
+        progress = false;
+        // Big IOs on the global chain hold their node credit already: one starts as soon as the
+        // global credit covers it.
+        while (!m_kvBigQ.empty() && KvBigFree() >= static_cast<int64_t>(m_kvBigQ.front().length))
+        {
+            const KvReq head = m_kvBigQ.front();
+            m_kvBigQ.pop_front();
+            KvBigFree() -= static_cast<int64_t>(head.length);
+            KvStartRead(head);
+            progress = true;
+        }
+        // Node chains, first in first out. A small IO needs its node's credit. A big IO needs
+        // both credits: with the node's credit but not the global one it takes the node's credit
+        // and moves on to the global chain; without the node's credit it stays and holds the chain.
+        for (auto& entry : m_kvChains)
+        {
+            int64_t& node = entry.second.free;
+            while (!entry.second.chain.empty())
+            {
+                const KvReq head = entry.second.chain.front();
+                const bool big = head.length >= m_kvBigIoThresholdBytes;
+                if (entry.second.total < static_cast<int64_t>(head.length))
+                {
+                    // A resize never strands an IO: the chain's credit covers at least one of its WQEs.
+                    node += static_cast<int64_t>(head.length) - entry.second.total;
+                    entry.second.total = static_cast<int64_t>(head.length);
+                }
+                if (node < static_cast<int64_t>(head.length))
+                {
+                    break;
+                }
+                entry.second.chain.pop_front();
+                node -= static_cast<int64_t>(head.length);
+                if (big && KvBigFree() < static_cast<int64_t>(head.length))
+                {
+                    KvReq moved = head;
+                    moved.nodeCharged = true;
+                    m_kvBigQ.push_back(moved);
+                }
+                else
+                {
+                    if (big)
+                    {
+                        KvBigFree() -= static_cast<int64_t>(head.length);
+                    }
+                    KvStartRead(head);
+                }
+                progress = true;
+            }
+        }
+    }
+    for (auto it = m_kvChains.begin(); it != m_kvChains.end();)
+    {
+        // A node whose chain is empty and whose credit is all back has nothing left to keep.
+        it = it->second.chain.empty() && it->second.free == it->second.total ? m_kvChains.erase(it)
+                                                                            : std::next(it);
+    }
+}
+
+void
+UbController::KvReturnCredit(const KvPushTask& push, uint64_t bytes)
+{
+    // The data has left the 1815e: its credit is free again, from the node and, for a big IO,
+    // from the global credit.
+    KvChainFree(KvChainKey(push.dstNode, push.qpn)) += static_cast<int64_t>(bytes);
+    if (push.wqeLength >= m_kvBigIoThresholdBytes)
+    {
+        KvBigFree() += static_cast<int64_t>(bytes);
+    }
+}
+
+
+void
+UbController::OnKvCredit(uint32_t requester, uint32_t qpn, uint64_t total)
+{
+    // The 1825 resizes a QP's credit: what running IOs hold stays charged, the rest of the new
+    // size is free (a smaller size may leave the IOs over-committed until their reads finish).
+    const int64_t size = static_cast<int64_t>(total);
+    if (qpn == UB_KV_CREDIT_GLOBAL)
+    {
+        // Each 1825 grants its share of the global credit; the 1815e's global credit is their sum.
+        const int64_t granted = size;
+        const auto it = m_kvBigPerGateway.find(requester);
+        const int64_t before = it == m_kvBigPerGateway.end() ? 0 : it->second;
+        m_kvBigPerGateway[requester] = granted;
+        const int64_t delta = granted - before;
+        m_kvBigTotal += delta;
+        KvBigFree() += delta;
+    }
+    else
+    {
+        const uint64_t key = KvChainKey(requester, qpn);
+        KvChainFree(key); // applies the configured size on first use
+        KvChain& chain = m_kvChains[key];
+        chain.free += size - chain.total;
+        chain.total = size;
+    }
+    KvDequeue();
+}
+
+void
+UbController::KvQueueCheck()
+{
+    KvDequeue();
+    KvScheduleCheck();
+}
+
+void
+UbController::KvScheduleCheck()
+{
+    if (m_kvQueueEvent.IsPending())
+    {
+        return;
+    }
+    if (m_kvChains.empty() && m_kvBigQ.empty() && m_kvPushTasks.empty())
+    {
+        return;
+    }
+    m_kvQueueEvent =
+        Simulator::Schedule(m_kvQueueCheckInterval, &UbController::KvQueueCheck, this);
+}
+
+void
+UbController::SubmitKvRead(uint64_t taskKey)
+{
+    const auto it = m_kvPushTasks.find(taskKey);
     if (it == m_kvPushTasks.end())
     {
         return;
     }
     Ptr<UbSsd> ssd = GetUbSsd();
-    if (ssd != nullptr)
+    if (ssd == nullptr)
     {
-        ssd->SubmitRead(taskId,
-                        it->second.remaining,
-                        MakeCallback(&UbController::StartKvPush, this, taskId),
-                        true);
+        Simulator::Schedule(MicroSeconds(50), &UbController::StartKvPush, this, taskKey);
+        return;
     }
-    else
+    // The IO is read from the SSD in units, all issued at once; the units are merged and the
+    // IO enters its VL queue when the last one is back.
+    const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+    uint64_t left = it->second.remaining;
+    it->second.readsLeft = static_cast<uint32_t>((left + unit - 1) / unit);
+    while (left > 0)
     {
-        Simulator::Schedule(MicroSeconds(50), &UbController::StartKvPush, this, taskId);
+        const uint64_t bytes = std::min(left, unit);
+        left -= bytes;
+        ssd->SubmitRead(static_cast<uint32_t>((taskKey >> 8) * 64 + (taskKey & 0xFF)), bytes,
+                       MakeCallback(&UbController::OnKvReadUnit, this, taskKey), true);
     }
 }
 
 void
-UbController::StartKvPush(uint32_t taskId)
+UbController::OnKvReadUnit(uint64_t taskKey)
+{
+    const auto it = m_kvPushTasks.find(taskKey);
+    if (it == m_kvPushTasks.end())
+    {
+        return;
+    }
+    // Each 4KB sub-IO gives its credit back as soon as the SSD has read it; the merged IO
+    // waits in the VL queue without holding credit.
+    KvReturnCredit(it->second, std::min(it->second.wqeLength - (it->second.readsLeft - 1) * m_kvSsdReadUnitBytes, m_kvSsdReadUnitBytes));
+    if (--it->second.readsLeft > 0)
+    {
+        KvDequeue();
+        return;
+    }
+    StartKvPush(taskKey);
+}
+
+void
+UbController::StartKvPush(uint64_t taskKey)
 {
     // The 1825 doorbelled this request only after reserving room for the WHOLE WQE in its
     // per-VL receive buffer, so the 1815e simply pushes the entire response at line rate --
     // there is no mid-WQE pacing and no per-flow push state on the ASU.
-    PumpKvPush(taskId);
+    PumpKvPush(taskKey);
 }
 
 void
-UbController::PumpKvPush(uint32_t taskId)
+UbController::PumpKvPush(uint64_t taskKey)
 {
-    const auto it = m_kvPushTasks.find(taskId);
+    const auto it = m_kvPushTasks.find(taskKey);
     if (it == m_kvPushTasks.end())
     {
         return;
@@ -993,14 +1295,16 @@ UbController::PumpKvPush(uint32_t taskId)
     {
         return;
     }
-    while (push.remaining > 0)
+    uint64_t left = push.remaining;
+    while (left > 0 && push.remaining > 0)
     {
-        const uint32_t frameBytes = static_cast<uint32_t>(std::min<uint64_t>(push.remaining, 4096));
+        const uint32_t frameBytes =
+            static_cast<uint32_t>(std::min<uint64_t>({left, push.remaining, 4096}));
         UbKvHeader kv;
         kv.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_DATA));
         kv.SetVl(push.vl);
         kv.SetLength(frameBytes);
-        kv.SetTaskId(taskId);
+        kv.SetTaskId(push.taskId);
         kv.SetOffset(push.offset);
         kv.SetSeq(push.offset / 4096);
         kv.SetQpn(push.qpn);
@@ -1021,16 +1325,28 @@ UbController::PumpKvPush(uint32_t taskId)
                                     UbDatalinkHeaderConfig::PACKET_CNA16);
         if (!service->SendRawFrame(packet, port->GetIfIndex(), push.vl))
         {
-            Simulator::Schedule(MicroSeconds(1), &UbController::PumpKvPush, this, taskId);
+            // no link credit right now: the retry continues with what is left of the WQE
+            Simulator::Schedule(MicroSeconds(1), &UbController::PumpKvPush, this, taskKey);
             return;
         }
         push.offset += frameBytes;
         push.remaining -= frameBytes;
+        left -= frameBytes;
     }
+    // The 1815e has sent the whole request: its completion goes to the requester once the
+    // batch's last IO is out.
+    if (push.ioCount > 1 && --m_kvBatchLeft[push.taskId] > 0)
+    {
+        m_kvPushTasks.erase(it);
+        KvDequeue();
+        return;
+    }
+    m_kvBatchLeft.erase(push.taskId);
     UbKvHeader done;
-    done.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_DONE));
+    done.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_CQE));
     done.SetVl(push.vl);
-    done.SetTaskId(taskId);
+    done.SetLength(static_cast<uint32_t>(push.wqeLength * push.ioCount));
+    done.SetTaskId(push.taskId);
     done.SetQpn(push.qpn);
     Ptr<Packet> packet = Create<Packet>(0);
     packet->AddHeader(done);
@@ -1048,6 +1364,10 @@ UbController::PumpKvPush(uint32_t taskId)
                                 RoutingType::PER_FLOW_SHORTEST_PATHS,
                                 UbDatalinkHeaderConfig::PACKET_CNA16);
     service->SendRawFrame(packet, port->GetIfIndex(), push.vl);
+    if (KvAsuQueueEnabled())
+    {
+        KvDequeue();
+    }
     if (push.rereads.empty())
     {
         m_kvPushTasks.erase(it);
@@ -1058,7 +1378,7 @@ UbController::PumpKvPush(uint32_t taskId)
         push.remaining = std::get<1>(push.rereads.front());
         push.ubPort = std::get<2>(push.rereads.front());
         push.rereads.pop();
-        SubmitKvRead(taskId);
+        SubmitKvRead(taskKey);
     }
 }
 

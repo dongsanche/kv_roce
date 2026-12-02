@@ -1347,6 +1347,7 @@ class UbKvHeader : public Header
     void SetOffset(uint32_t offset);
     void SetSeq(uint32_t seq);
     void SetQpn(uint32_t qpn);
+    void SetDstPort(uint16_t dstPort);
     uint8_t GetOpcode() const;
     uint8_t GetVl() const;
     uint32_t GetLength() const;
@@ -1355,6 +1356,7 @@ class UbKvHeader : public Header
     uint32_t GetOffset() const;
     uint32_t GetSeq() const;
     uint32_t GetQpn() const;
+    uint16_t GetDstPort() const;
 
   private:
     uint8_t m_opcode{0};
@@ -1365,6 +1367,7 @@ class UbKvHeader : public Header
     uint32_t m_offset{0};
     uint32_t m_seq{0};
     uint32_t m_qpn{0};
+    uint16_t m_dstPort{0xFFFF}; // 0xFFFF = not specified (route to any port of the destination)
 };
 
 } // namespace ns3

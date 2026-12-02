@@ -123,12 +123,32 @@ UbApp::GetTypeId(void)
                            BooleanValue(true),
                            MakeBooleanAccessor(&UbApp::m_kvRereadWholeTail),
                            MakeBooleanChecker())
+            .AddAttribute("KvQpsPerPort",
+                          "KV-push: QPs a requester spreads its reads to one (destination ASU port, "
+                          "priority) over; each request goes to the QP with the fewest bytes in flight.",
+                          UintegerValue(1),
+                          MakeUintegerAccessor(&UbApp::m_kvQpsPerPort),
+                          MakeUintegerChecker<uint32_t>(1, 256))
+            .AddAttribute("KvBatchCount",
+                          "KV-push: IOs named by one READ request header (a batch); the 1815e "
+                          "chains and credits each IO of the batch on its own.",
+                          UintegerValue(1),
+                          MakeUintegerAccessor(&UbApp::m_kvBatchCount),
+                          MakeUintegerChecker<uint32_t>(1, 0xFFFF))
             .AddAttribute("KvCnpInterval",
                            "KV-push scheme 1: minimum interval between the CNPs the requester "
                            "sends for one QP while it keeps receiving FECN-marked data.",
                            TimeValue(MicroSeconds(50)),
                            MakeTimeAccessor(&UbApp::m_kvCnpInterval),
                            MakeTimeChecker())
+            .AddAttribute("KvReReadEnabled",
+                           "KV-push: whether the requester re-reads a WQE whose data stops "
+                           "arriving. Off on a lossless fabric (PFC plus credit backpressure), "
+                           "where a stalled WQE is held rather than lost and a timer-driven "
+                           "re-read would only duplicate it.",
+                           BooleanValue(true),
+                           MakeBooleanAccessor(&UbApp::m_kvReReadEnabled),
+                           MakeBooleanChecker())
             .AddAttribute("KvMaxRetransmits",
                            "KV-push: consecutive re-reads of one task without any progress "
                            "before the requester stops retrying.",
@@ -162,7 +182,15 @@ UbApp::GetTypeId(void)
             .AddTraceSource("WqeTaskCompletesNotify",
                             "WQE Task Completes, taskId",
                             MakeTraceSourceAccessor(&UbApp::m_traceWqeTaskCompletesNotify),
-                            "ns3::UbApp::WqeTaskCompletesNotify");
+                            "ns3::UbApp::WqeTaskCompletesNotify")
+            .AddTraceSource("KvTaskCompletesNotify",
+                            "KV-push IO completes: node, task, QPN, bytes, request time, re-reads",
+                            MakeTraceSourceAccessor(&UbApp::m_traceKvTaskCompletesNotify),
+                            "ns3::UbApp::KvTaskCompletesNotify")
+            .AddTraceSource("KvTaskRereadNotify",
+                            "KV-push IO re-read: node, task, QPN, from seq, end seq",
+                            MakeTraceSourceAccessor(&UbApp::m_traceKvTaskRereadNotify),
+                            "ns3::UbApp::KvTaskRereadNotify");
     return tid;
 }
 
@@ -200,6 +228,7 @@ UbApp::DoDispose(void)
         entry.second.holeTimer.Cancel();
     }
     m_kvRxTasks.clear();
+    m_kvSendEvent.Cancel();
     Application::DoDispose();
 }
 
@@ -470,7 +499,7 @@ UbApp::SendTraffic(UbTrafficGen::RuntimeTask task)
         if (kvPush && task.op == UbTrafficGen::RuntimeTaskOp::URMA_READ)
         {
             // KV-push protocol: one READ request per WQE; the ASU then actively pushes.
-            SendKvReadRequest(task);
+            QueueKvReadRequest(task);
             return;
         }
     }
@@ -841,14 +870,29 @@ uint32_t
 UbApp::KvQpn(const UbTrafficGen::RuntimeTask& task)
 {
     const auto key = std::make_tuple(task.destNode, task.srcPortId, task.dstPortId, task.priority);
-    const auto it = m_kvQpns.find(key);
-    if (it != m_kvQpns.end())
+    std::vector<uint32_t>& group = m_kvQpns[key];
+    // QPs are created one per request: a group's QPNs then interleave with the other groups'
+    // (the requests are issued round robin over the groups), so a round robin over QPNs at the
+    // 1825 spreads the doorbells over the ASU ports instead of sweeping them one after another.
+    if (group.size() < m_kvQpsPerPort)
     {
-        return it->second;
+        group.push_back(m_kvNextQpn++);
     }
-    const uint32_t qpn = m_kvNextQpn++;
-    m_kvQpns.emplace(key, qpn);
-    return qpn;
+    // Load balance: the QP with the fewest bytes in flight; ties go round robin over the group.
+    uint32_t& rr = m_kvQpRr[key];
+    size_t best = rr % group.size();
+    for (size_t k = 0; k < group.size(); ++k)
+    {
+        const size_t idx = (best + k) % group.size();
+        if (m_kvQpInflight[group[idx]] < m_kvQpInflight[group[best]])
+        {
+            best = idx;
+        }
+    }
+    rr = static_cast<uint32_t>((best + 1) % group.size());
+    m_kvQpInflight[group[best]] += task.dataSize;
+    m_kvQpTaskBytes[task.taskId] = task.dataSize;
+    return group[best];
 }
 
 void
@@ -865,6 +909,7 @@ UbApp::SendKvCnp(uint32_t taskId)
     kv.SetVl(rx.vl);
     kv.SetTaskId(taskId);
     kv.SetQpn(rx.qpn);
+    kv.SetDstPort(rx.dstPort);
     kv.SetSeq(taskId);
     if (!EnqueueKvFrame(FirstUbPort(), rx.destNode, rx.vl, kv, 0))
     {
@@ -888,10 +933,51 @@ UbApp::SendKvCqe(uint32_t taskId)
     kv.SetLength(static_cast<uint32_t>(rx.expected));
     kv.SetTaskId(taskId);
     kv.SetQpn(rx.qpn);
+    kv.SetDstPort(rx.dstPort);
     kv.SetSeq(taskId);
     if (!EnqueueKvFrame(FirstUbPort(), rx.destNode, rx.vl, kv, 0))
     {
         NS_LOG_WARN("KV CQE enqueue failed for task " << taskId);
+    }
+}
+
+void
+UbApp::QueueKvReadRequest(const UbTrafficGen::RuntimeTask& task)
+{
+    const auto group = std::make_tuple(task.destNode, task.srcPortId, task.dstPortId, task.priority);
+    m_kvSendQueues[task.priority][group].push_back(task);
+    if (!m_kvSendEvent.IsPending())
+    {
+        // Deferred to the end of the current instant so that a burst of posted WQEs is queued
+        // on all its QP groups before the round robin starts.
+        m_kvSendEvent = Simulator::Schedule(Time(0), &UbApp::PumpKvSendQueues, this);
+    }
+}
+
+void
+UbApp::PumpKvSendQueues()
+{
+    while (!m_kvSendQueues.empty())
+    {
+        const auto priIt = m_kvSendQueues.begin();
+        auto& groups = priIt->second;
+        auto it = groups.upper_bound(m_kvLastServedGroup[priIt->first]);
+        if (it == groups.end())
+        {
+            it = groups.begin();
+        }
+        const UbTrafficGen::RuntimeTask task = it->second.front();
+        it->second.pop_front();
+        m_kvLastServedGroup[priIt->first] = it->first;
+        if (it->second.empty())
+        {
+            groups.erase(it);
+        }
+        if (groups.empty())
+        {
+            m_kvSendQueues.erase(priIt);
+        }
+        SendKvReadRequest(task);
     }
 }
 
@@ -904,6 +990,8 @@ UbApp::SendKvReadRequest(const UbTrafficGen::RuntimeTask& task)
     rx.destNode = task.destNode;
     rx.vl = task.priority;
     rx.qpn = KvQpn(task);
+    rx.dstPort = task.hasDstPortId ? static_cast<uint16_t>(task.dstPortId) : 0xFFFF;
+    rx.startPs = Simulator::Now().GetPicoSeconds();
     m_kvCompleted.erase(task.taskId);
     SendKvReadRange(task.taskId, KvTotalSeq(rx));
 }
@@ -928,10 +1016,12 @@ UbApp::SendKvReadRange(uint32_t taskId, uint32_t endSeq)
     kv.SetVl(rx.vl);
     kv.SetLength(static_cast<uint32_t>((holeEnd < rx.expected ? holeEnd : rx.expected) - offset));
     kv.SetTaskId(taskId);
-    kv.SetKvAddr(static_cast<uint64_t>(taskId) * 4096ULL + offset);
+    // The request header names a batch: kvAddr[63:48] = IOs in the batch, the rest the address.
+    kv.SetKvAddr((static_cast<uint64_t>(m_kvBatchCount) << 48) | static_cast<uint64_t>(taskId) * 4096ULL | offset);
     kv.SetOffset(static_cast<uint32_t>(offset));
     kv.SetSeq(taskId);
     kv.SetQpn(rx.qpn);
+    kv.SetDstPort(rx.dstPort);
 
     if (!EnqueueKvFrame(FirstUbPort(), rx.destNode, rx.vl, kv, 0))
     {
@@ -943,6 +1033,10 @@ UbApp::SendKvReadRange(uint32_t taskId, uint32_t endSeq)
 void
 UbApp::ArmKvIdleTimer(uint32_t taskId)
 {
+    if (!m_kvReReadEnabled)
+    {
+        return;
+    }
     const auto it = m_kvRxTasks.find(taskId);
     if (it == m_kvRxTasks.end())
     {
@@ -963,6 +1057,10 @@ UbApp::ArmKvIdleTimer(uint32_t taskId)
 void
 UbApp::ArmKvHoleTimer(uint32_t taskId)
 {
+    if (!m_kvReReadEnabled)
+    {
+        return;
+    }
     const auto it = m_kvRxTasks.find(taskId);
     if (it == m_kvRxTasks.end() || it->second.holeTimer.IsPending())
     {
@@ -1015,6 +1113,8 @@ UbApp::KvReread(uint32_t taskId)
         return;
     }
     ++rx.retries;
+    ++rx.rereads;
+    m_traceKvTaskRereadNotify(GetNode()->GetId(), taskId, rx.qpn, rx.baseSeq, endSeq);
     SendKvReadRange(taskId, endSeq);
 }
 
@@ -1114,10 +1214,20 @@ UbApp::HandleKvFrame(Ptr<Packet> frame,
             rx.idleTimer.Cancel();
             if (m_kvCompleted.insert(taskId).second)
             {
-                if (KvCcEnabled())
+                const auto charged = m_kvQpTaskBytes.find(taskId);
+                if (charged != m_kvQpTaskBytes.end())
                 {
-                    SendKvCqe(taskId);
+                    m_kvQpInflight[rx.qpn] = m_kvQpInflight[rx.qpn] >= charged->second
+                                                ? m_kvQpInflight[rx.qpn] - charged->second
+                                                : 0;
+                    m_kvQpTaskBytes.erase(charged);
                 }
+                m_traceKvTaskCompletesNotify(GetNode()->GetId(),
+                                             taskId,
+                                             rx.qpn,
+                                             static_cast<uint32_t>(rx.expected),
+                                             rx.startPs,
+                                             rx.rereads);
                 UbTrafficGen::Get()->OnTaskCompleted(taskId);
             }
         }
@@ -1131,8 +1241,9 @@ UbApp::HandleKvFrame(Ptr<Packet> frame,
         }
         break;
     }
-    case KvOpcode::KV_DONE:
+    case KvOpcode::KV_CQE:
     {
+        // The 1815e's completion: data still missing means it is lost on the way; wait, then re-read.
         const auto it = m_kvRxTasks.find(taskId);
         if (it != m_kvRxTasks.end() && m_kvCompleted.count(taskId) == 0)
         {

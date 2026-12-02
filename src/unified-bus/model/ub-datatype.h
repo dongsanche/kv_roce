@@ -468,12 +468,16 @@ constexpr uint8_t UB_CNA_NLP_KVPUSH = 0x5;
 
 enum class KvOpcode : uint8_t {
     KV_READ_REQ = 0, // NPU -> ASU: {kvAddr, length, taskId} -- one packet per WQE
-    KV_DATA = 1,     // ASU -> NPU: 4KB push frame {offset, length, taskId}
-    KV_CREDIT = 2,   // 1825 -> ASU: push credit in bytes (returned per forwarded data)
+    KV_DATA = 1,     // ASU -> NPU: 4KB push frame {offset, length, taskId, qpn}
+    KV_CREDIT = 2,   // 1825 -> ASU: new size of a 1815e credit {length = bytes, qpn, kvAddr = requester};
+                     // qpn == UB_KV_CREDIT_GLOBAL addresses the 1815e's global big-IO credit, qpn ==
+                     // UB_KV_CREDIT_NODE the requester node's credit.
     KV_DONE = 3,     // ASU -> NPU: whole WQE pushed {taskId}
     KV_CNP = 4,      // NPU -> 1825: ECN echo {qpn}; the 1825 consumes it (scheme 1 credit decrease)
     KV_CQE = 5,      // NPU -> ASU via 1825: WQE complete {taskId, qpn, length, kvAddr = QP credit}
 };
+constexpr uint32_t UB_KV_CREDIT_GLOBAL = 0xFFFFFFFFu;
+constexpr uint32_t UB_KV_CREDIT_NODE = 0xFFFFFFFEu;
 constexpr uint8_t UB_CTPH_NLP_COMPACT_TAH = 0x0;
 constexpr uint8_t UB_CTPH_NLP_UPI32_EID128_TAH = 0x1;
 constexpr uint8_t UB_CTPH_NLP_UPI16_EID40_TAH = 0x2;

@@ -579,6 +579,9 @@ void UbPort::DequeuePacket(void)
         if (ubSwitch != nullptr && ubSwitch->GetAllocator() != nullptr) {
             ubSwitch->GetAllocator()->ScheduleTriggerAllocator(this);
         }
+        if (ubSwitch != nullptr) {
+            ubSwitch->OnEgressQueueDrained(this);
+        }
     }
 
     if (!m_faultCallBack.IsNull()) {

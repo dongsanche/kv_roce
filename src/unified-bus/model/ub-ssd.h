@@ -6,20 +6,24 @@
 #include "ns3/data-rate.h"
 #include "ns3/nstime.h"
 #include "ns3/object.h"
+#include "ns3/random-variable-stream.h"
 #include "ns3/type-id.h"
 
 #include <cstdint>
-#include <queue>
+#include <deque>
+#include <map>
 #include <vector>
 
-namespace ns3 {
+namespace ns3
+{
 
 /**
  * @brief ASU 侧 SSD 存储模型。
  *
- * 把 ASU 的存储访问从「0 延迟、无限带宽」改成显式的 SSD 服务：按 Jetty 分队列，
- * WRR 按请求个数调度，每个事务服务时间 = latency + bytes / bandwidth。SSD 是单一
- * 服务器，同一时刻只服务一个请求，因此 bandwidth 即聚合吞吐上限。
+ * 每个 1815e 挂 SsdCount 块盘，请求按 jettyNum 落到一块盘；每块盘有 LanesPerSsd 条并行通道
+ * 承担访问延迟（每个 4KB 请求抽一个对数正态分布的随机延迟，中位数 ReadLatency），再用盘自己的
+ * 带宽服务器（Bandwidth）串行传出数据。两个阶段都会排队：设备利用率越高，尾部延迟越大。
+ * 小 IO 受通道数/延迟限制，大 IO 受带宽限制。
  */
 class UbSsd : public Object
 {
@@ -28,66 +32,81 @@ class UbSsd : public Object
     UbSsd();
     ~UbSsd() override;
 
-    void SetReadLatency(Time t);
-    void SetWriteLatency(Time t);
-    void SetBandwidth(DataRate r);
-    void SetQueueCount(uint32_t n);
-    void SetQueueWeights(const std::vector<uint32_t>& weights);
-
-    Time GetReadLatency() const;
-    Time GetWriteLatency() const;
-    DataRate GetBandwidth() const;
-
     /**
-     * 提交一个读事务（jettyNum 决定队列，bytes 决定带宽项）。
-     * 当 SSD 服务完（(chargeLatency ? latency : 0) + bytes/bandwidth，经 WRR 串行）
-     * 后触发 done。chargeLatency 用于让一次读/写的固定 latency 只按事务收一次，
-     * 而不是按 TA segment 重复收。
+     * 提交一个读事务：jettyNum 决定落到哪块盘，bytes 决定传输时间。SSD 服务完
+     * （chargeLatency ? 随机访问延迟 : 0，然后 bytes/bandwidth）后触发 done。
+     * chargeLatency 让一次读的固定延迟只按事务收一次。
      */
     void SubmitRead(uint32_t jettyNum, uint64_t bytes, Callback<void> done, bool chargeLatency = true);
-
     /**
-     * 提交一个写事务；服务时间用 write latency。
+     * 提交一个写事务；访问延迟用 write latency。
      */
     void SubmitWrite(uint32_t jettyNum,
                      uint64_t bytes,
                      Callback<void> done,
                      bool chargeLatency = true);
 
+    void SetNodeId(uint32_t nodeId);
+    uint32_t GetSsdCount() const;
+    uint32_t GetLanesPerSsd() const;
+    /** 盘 device 已完成的请求数。 */
+    uint64_t GetServedRequests(uint32_t device) const;
+    /** 盘 device 累计的传输忙时（利用率 = 忙时 / 运行时长）。 */
+    Time GetTransferBusyTime(uint32_t device) const;
+
   protected:
     void DoDispose() override;
 
   private:
-    struct Request
+    // One IO's units wait together; the device serves its IOs round robin, so the 256 units
+    // of a big IO never queue ahead of a small IO's single unit.
+    struct Unit
     {
         uint64_t bytes{0};
         Callback<void> done;
         bool isWrite{false};
         bool chargeLatency{true};
+        uint32_t depth{0};
     };
-
-    Time m_readLatency;
-    Time m_writeLatency;
-    DataRate m_bandwidth;
-    uint32_t m_queueCount{1};
-    std::vector<uint32_t> m_weights;
-    std::vector<std::queue<Request>> m_queues;
-
-    // WRR + 串行状态
-    uint32_t m_roundIdx{0};
-    uint32_t m_servedInQueue{0};
-    Time m_busyUntil{0};
-    bool m_servicePending{false};
+    struct Device
+    {
+        std::map<uint32_t, std::deque<Unit>> ioQueues; // task -> its units waiting for a lane
+        uint32_t rr{0};                                // task the round robin served last
+        std::vector<Time> laneFree; // 每条通道何时空闲
+        Time transferFree{0};       // 带宽服务器何时空闲
+        uint64_t requests{0};
+        Time transferBusy{0};
+        uint32_t inFlight{0};
+        EventId service;
+    };
 
     void Submit(uint32_t jettyNum,
                 uint64_t bytes,
                 Callback<void> done,
                 bool isWrite,
                 bool chargeLatency);
-    void ScheduleService();
-    void ServiceNext();
-    bool PickNext(uint32_t& queueIdx, Request& req);
-    uint32_t MapJettyToQueue(uint32_t jettyNum) const;
+    Time DrawLatency(bool isWrite, uint32_t deviceIndex);
+    Time DrawTransfer(uint64_t bytes);
+    void EnsureDevices();
+    void ServiceNext(uint32_t deviceIndex);
+    bool PickNext(uint32_t deviceIndex, Unit& unit);
+    void Complete(uint32_t device, uint32_t depth, uint64_t bytes, Time submitted, uint32_t task, Callback<void> done);
+
+    Time m_readLatency{MicroSeconds(73)};
+    Time m_writeLatency{MicroSeconds(80)};
+    double m_latencySigma{0.36};
+    // The access-time spread widens with the device's queue: sigma rises by LatencySigmaLoadDelta
+    // while the units in flight go from LatencySigmaLoadFrom to LatencySigmaLoadTo.
+    double m_latencySigmaLoadDelta{0.04};
+    uint32_t m_latencySigmaLoadFrom{192};
+    uint32_t m_latencySigmaLoadTo{256};
+    DataRate m_bandwidth{DataRate("11.6GB/s")};
+    double m_bandwidthSigma{1.0}; // log-normal spread of the transfer time (controller/PCIe jitter)
+    uint32_t m_ssdCount{5};
+    uint32_t m_lanesPerSsd{512};
+    std::vector<Device> m_devices;
+    uint32_t m_nodeId{0};
+    Ptr<LogNormalRandomVariable> m_rng;
 };
 
 } // namespace ns3

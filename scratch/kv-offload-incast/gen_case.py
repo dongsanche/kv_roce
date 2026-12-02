@@ -30,6 +30,7 @@ import argparse
 import csv
 import json
 import os
+import random
 import sys
 
 DEFAULT_NETWORK_ATTRIBUTES = """default ns3::UbApp::EnableMultiPath "false"
@@ -55,10 +56,33 @@ default ns3::UbApp::KvHoleTimeout "{kv_hole_timeout}"
 default ns3::UbApp::KvRereadWholeTail "{kv_reread_whole_tail}"
 default ns3::UbApp::KvMaxRetransmits "{kv_max_retrans}"
 default ns3::UbApp::KvCnpInterval "{kv_cnp_interval}"
-default ns3::UbDpu::KvInitCreditBytes "{kv_init_credit}"
-default ns3::UbDpu::KvMaxCreditBytes "{kv_max_credit}"
-default ns3::UbDpu::KvCreditAiBytes "{kv_credit_ai}"
-default ns3::UbDpu::KvCreditMdFactor "{kv_credit_md}"
+default ns3::UbApp::KvQpsPerPort "{kv_qps_per_port}"
+default ns3::UbApp::KvBatchCount "{kv_batch_count}"
+default ns3::UbApp::KvReReadEnabled "{kv_reread_enabled}"
+default ns3::UbDpu::KvCnpWindow "{kv_cnp_window}"
+default ns3::UbDpu::KvCnpFactor "{kv_cnp_factor}"
+default ns3::UbDpu::KvGrowQuiet "{kv_grow_quiet}"
+default ns3::UbDpu::KvCnpFloorWqes "{kv_cnp_floor_wqes}"
+default ns3::UbDpu::KvQpCreditCapBytes "{kv_chain_credit}"
+default ns3::UbDpu::KvCreditGrowBytes "{kv_credit_grow}"
+default ns3::UbController::KvBigIoThresholdBytes "{kv_big_io_threshold}"
+default ns3::UbController::KvChainCreditBytes "{kv_chain_credit}"
+default ns3::UbController::KvBigCreditBytes "{kv_big_credit}"
+default ns3::UbController::KvSsdReadUnitBytes "{kv_ssd_read_unit}"
+default ns3::UbController::KvEgressIoBurstBytes "{kv_egress_io_burst}"
+default ns3::UbController::KvChainGranularity "{kv_chain_granularity}"
+default ns3::UbDpu::KvCreditPerQp "{kv_credit_per_qp}"
+default ns3::UbDpu::KvCreditIncast "{kv_credit_incast}"
+default ns3::UbDpu::KvGlobalCreditDynamic "{kv_global_credit_dynamic}"
+default ns3::UbDpu::KvLanePaceDynamic "{kv_lane_pace_dynamic}"
+default ns3::UbDpu::KvSinkCapInitBps "{kv_sink_cap_init_bps}"
+default ns3::UbDpu::KvSinkCapMaxBps "{kv_sink_cap_max_bps}"
+default ns3::UbDpu::KvSinkCapStepBps "{kv_sink_cap_step_bps}"
+default ns3::UbDpu::KvLaneRateBps "{kv_lane_rate_bps}"
+default ns3::UbDpu::KvLaneBurstBytes "{kv_lane_burst}"
+default ns3::UbDpu::KvLaneShareBps "{kv_lane_share_bps}"
+default ns3::UbDpu::KvCreditTime "{kv_credit_time}"
+default ns3::UbController::KvQueueCheckInterval "{kv_queue_check}"
 # DPU CC role: TRANSPARENT (pure forwarder, rate control lives on the ASU CTP CC) or RP
 # (the DPU is the RoCE reaction point, paces its RoCE-side egress and backpressures the ASU).
 default ns3::UbDpu::CcRole "{dpu_role}"
@@ -76,14 +100,12 @@ default ns3::UbTransportChannel::RoutingType "PER_FLOW_SHORTEST_PATHS"
 default ns3::UbSwitchAllocator::AllocationTime "+10ns"
 default ns3::UbQueueManager::ReservePerQueueBytes "0"
 default ns3::UbQueueManager::SharedPoolBytes "{shared_pool_bytes}"
-# SharedPoolBytes + HeadroomPerPortBytes are the 1825/union receive buffer. The 1825
-# grants CBFC credit to the ASUs from this buffer space (pull WQE when space is free), so
-# the buffer size directly bounds how much transient ASU credit can be in flight. The
-# peer's initial credit is CbfcInitCreditCell(6553) x cell(160B) ~= 1 MB, so a per-port
-# headroom below ~1 MB drops ("ingress buffer full") under incast. 2 MB (2x the initial
-# credit) leaves margin.
-default ns3::UbQueueManager::HeadroomPerPortBytes "2097152"
-default ns3::UbQueueManager::AlphaShift "7"
+# SharedPoolBytes + HeadroomPerPortBytes are the union/1825 receive buffer. Under
+# --kv-pfc-bp the 1825 hands a frame's CBFC credit back to the union only once it has
+# forwarded the frame to RoCE, so a PFC-paused VL keeps its frames (up to one whole WQE
+# per lane) inside this headroom: it is the union -> 1825 credit per port.
+default ns3::UbQueueManager::HeadroomPerPortBytes "{headroom_bytes}"
+default ns3::UbQueueManager::AlphaShift "{pfc_alpha_shift}"
 default ns3::UbQueueManager::DynamicPfcResumeGapBytes "8192"
 default ns3::UbHostDcqcn::CnpInterval "+50000ns"
 # DCQCN LineRate/InitialRate are NOT set here: UbHostDcqcn::OnTpAttached derives them from the
@@ -117,7 +139,10 @@ default ns3::UbCtpTransportService::CcCnpInterval "{ctp_cnp_interval}"
 default ns3::UbSsd::ReadLatency "{ssd_read_latency}"
 default ns3::UbSsd::WriteLatency "{ssd_write_latency}"
 default ns3::UbSsd::Bandwidth "{ssd_bandwidth}"
-default ns3::UbSsd::QueueCount "{ssd_queue_count}"
+default ns3::UbSsd::SsdCount "{ssd_count}"
+default ns3::UbSsd::LanesPerSsd "{ssd_lanes}"
+default ns3::UbSsd::LatencySigma "{ssd_latency_sigma}"
+default ns3::UbSsd::BandwidthSigma "{ssd_bandwidth_sigma}"
 
 global UB_FAULT_ENABLE "false"
 global UB_PRIORITY_NUM "16"
@@ -132,6 +157,8 @@ global UB_UNION_STATIC_INGRESS_MAP "{union_static_map}"
 global UB_PULL_MODE "{pull_mode}"
 global UB_KV_PUSH_MODE "{kv_push_mode}"
 global UB_KV_CC "{kv_cc}"
+global UB_KV_PFC_BP "{kv_pfc_bp}"
+global UB_KV_ASU_QUEUE "{kv_asu_queue}"
 default ns3::UbDpu::PullMode "{pull_mode}"
 # Union-only DCQCN thresholds: applied only to CBFC bus switches (the union on the UB side);
 # RoCE (PFC) switches keep the ns3::UbSwitchDcqcn defaults above.
@@ -145,6 +172,7 @@ global UB_PACKET_TRACE_ENABLE "false"
 global UB_PORT_TRACE_ENABLE "true"
 global UB_RECORD_PKT_TRACE "false"
 global UB_FLOW_CONTROL_TRACE_ENABLE "true"
+global UB_SSD_TRACE_ENABLE "true"
 global UB_CONGESTION_CONTROL_TRACE_ENABLE "{cc_trace_enable}"
 
 global UB_PARSE_TRACE_ENABLE "true"
@@ -169,13 +197,6 @@ def parse_bw_gbps(value: str) -> int:
     if value.endswith("MBPS"):
         return 0
     sys.exit(f"unsupported bandwidth {value!r}; use e.g. 200Gbps")
-
-
-def scale_bandwidth(bw_str: str, count: int) -> str:
-    """按块数放大 SSD 带宽（每块 bw_str，共 count 块），返回聚合带宽字符串。"""
-    num_str = bw_str.rstrip("/s").rstrip("/S").strip()
-    total_gb = parse_bytes(num_str) * count / (1024**3)
-    return f"{total_gb:g}GB/s"
 
 
 # GLM-4-9B (ChatGLM) public model geometry used as the fallback inference example.
@@ -341,16 +362,26 @@ def main(argv):
                    help="inference number of autoregressive decode steps")
     p.add_argument("--tflops", type=float, default=500.0,
                    help="NPU compute throughput (TFLOPS) used to turn per-layer FLOPs into a duration")
-    p.add_argument("--ssd-read-latency", default="50us",
-                   help="ASU SSD fixed read latency per transaction")
+    p.add_argument("--ssd-read-latency", default="73us",
+                   help="ASU SSD median read access latency per 4KB transaction (log-normal around it)")
+    p.add_argument("--ssd-bandwidth-sigma", type=float, default=1.0,
+                   help="sigma of the log-normal transfer time at the device bandwidth")
     p.add_argument("--ssd-write-latency", default="80us",
                    help="ASU SSD fixed write latency per transaction")
-    p.add_argument("--ssd-bandwidth", default="12GB/s",
+    p.add_argument("--ssd-bandwidth", default="11.6GB/s",
                    help="per-SSD sequential bandwidth (PCIe 5.0 x4 NVMe)")
     p.add_argument("--ssd-count", type=int, default=5,
-                   help="number of SSDs per ASU; aggregate bandwidth = count x ssd-bandwidth")
-    p.add_argument("--ssd-queue-count", type=int, default=8,
-                   help="ASU SSD queue count (Jets mapped by jettyNum %% queue-count)")
+                   help="number of SSDs per ASU, each with its own queue and bandwidth")
+    p.add_argument("--ssd-lanes", type=int, default=512,
+                   help="concurrent 4KB accesses one SSD serves before requests queue up for it")
+    p.add_argument("--kv-ssd-read-unit", default="4KB",
+                   help="1815e reads an IO from the SSD in units of this size and merges them "
+                        "before the IO enters its VL queue")
+    p.add_argument("--kv-egress-io-burst", default="2MB",
+                   help="DWRR quantum per VL on the 1815e ports: one IO goes out back to back "
+                        "before another VL gets the port; 0 = frame-level interleave")
+    p.add_argument("--ssd-latency-sigma", type=float, default=0.36,
+                   help="sigma of the log-normal SSD access latency (p99 ~ exp(2.33 sigma) x median)")
     p.add_argument("--ctp-rate-ai", default="40Mbps",
                    help="CTP congestion-control additive rate increase")
     p.add_argument("--ctp-cnp-interval", default="50000ns",
@@ -361,10 +392,18 @@ def main(argv):
                    help="VL/priority for low-priority (background) ASU flows")
     p.add_argument("--high-asu-count", type=int, default=None,
                    help="number of ASUs treated as high priority (default: half)")
+    p.add_argument("--pfc-alpha-shift", type=int, default=7,
+                   help="RoCE switch PFC dynamic xoff = SharedPoolBytes >> alpha (7 = 96KB with "
+                        "the 12MB pool; 3 = 1.5MB covers a whole PAUSE cycle at a 200G sink and "
+                        "halves the pauses)")
     p.add_argument("--shared-pool-bytes", default="12582912",
                    help="UbQueueManager shared receive buffer for the union/1825 nodes; small "
                         "values make the 1825 backpressure propagate to the union so its egress "
                         "queue fills and it marks")
+    p.add_argument("--headroom-bytes", default=None,
+                   help="union/1825 per-port receive headroom; default = npu-count MiB (one "
+                        "1MiB CBFC credit per NPU VL: with --kv-pfc-bp a paused VL keeps its "
+                        "frames inside this headroom, 2MB drops)")
     p.add_argument("--cc-trace", action="store_true",
                    help="enable UB_CONGESTION_CONTROL_TRACE_ENABLE to emit DcqcnMarkTrace/CtpCnpTrace")
     p.add_argument("--no-cc", action="store_true",
@@ -423,25 +462,97 @@ def main(argv):
                    help="KV-push re-read scope: re-read one hole at a time (only up to the first "
                         "frame already received beyond the contiguous prefix) instead of the "
                         "default whole tail")
+    p.add_argument("--kv-chain-granularity", default="node", choices=["node", "qp"],
+                   help="1815e chains and credits: one per requester node, or per QP")
+    p.add_argument("--kv-credit-per-qp", default="node", choices=["node", "qp"],
+                   help="scheme 1: the 1825 computes one credit per QP, or one per requester node")
+    p.add_argument("--kv-lane-pace-dynamic", action="store_true",
+                   help="1825 RoCE egress: pace each lane to its sink's cap over the sink's lanes "
+                        "with backlog here (cap halves on a PFC pause, grows back when quiet)")
+    p.add_argument("--kv-sink-cap-init", default="100Gbps",
+                   help="dynamic lane pacing: a sink's initial cap per gateway")
+    p.add_argument("--kv-sink-cap-max", default="200Gbps",
+                   help="dynamic lane pacing: a sink's cap upper bound per gateway")
+    p.add_argument("--kv-sink-cap-step", default="5Gbps",
+                   help="dynamic lane pacing: cap growth per 55us tick when no pause for 200us")
+    p.add_argument("--kv-lane-rate", default="0",
+                   help="1825 RoCE egress: pace every (port, VL) lane to this rate (sink rate / lanes "
+                        "feeding it, e.g. 50Gbps); 0 = uncapped")
+    p.add_argument("--kv-lane-burst", default="32KB",
+                   help="1825 RoCE egress: burst size of the per-lane pacing")
+    p.add_argument("--kv-global-credit-dynamic", action="store_true",
+                   help="scheme 1: the 1825 sizes each 1815e's global big-IO credit from the bytes "
+                        "it recently forwarded for it x --kv-credit-time")
+    p.add_argument("--kv-credit-incast", action="store_true",
+                   help="scheme 1: size a QP's credit from the incast (lane share / active QPs x credit "
+                        "time) instead of its recent throughput")
+    p.add_argument("--kv-lane-share", default="50Gbps",
+                   help="scheme 1 (--kv-credit-incast): sink rate / lanes feeding it")
+    p.add_argument("--kv-credit-time", default="600us",
+                   help="scheme 1 (--kv-credit-incast): time of flight the credit covers")
     p.add_argument("--kv-cc", action="store_true",
                    help="KV-push congestion scheme 1: the NPU echoes CNPs for FECN-marked data, "
                         "the 1825 turns them into a per-QP byte credit carried on the CQE, and "
                         "the 1815e starts a WQE only while the QP's outstanding WQEs fit in it")
-    p.add_argument("--kv-init-credit", default="0",
-                   help="scheme 1 credit a QP starts with, e.g. '4MB'; 0 = twice its first WQE")
-    p.add_argument("--kv-max-credit", default="16MB",
-                   help="scheme 1 upper bound of a QP's credit after additive increase")
-    p.add_argument("--kv-credit-ai", default="128KB",
-                   help="scheme 1 bytes added to every QP's credit per 1825 update interval "
-                        "(RpUpdateInterval) while no CNP arrives")
-    p.add_argument("--kv-credit-md", default="0.5",
-                   help="scheme 1 fraction of a QP's credit removed by each CNP (never below "
-                        "one WQE of that QP)")
+    p.add_argument("--kv-pfc-bp", action="store_true",
+                   help="PFC backpressure: a PFC pause at the 1825 stops its RoCE egress for that "
+                        "VL and the doorbells of the QPs it carries; CBFC credit backpressures "
+                        "1815e <-> union <-> 1825 (the union and the 1815e keep their credit)")
+    p.add_argument("--kv-keep-reread", action="store_true",
+                   help="keep the requester's timer-driven re-reads under --kv-pfc-bp (they are "
+                        "off there by default: the fabric is lossless, a stalled WQE is only held)")
+    p.add_argument("--kv-asu-queue", action="store_true",
+                   help="1815e request queue (base version): a request is read from the SSD only "
+                        "against credit. A small IO (< --kv-big-io-threshold) needs its requester "
+                        "node's credit and waits on the node's chain; a big IO needs that and the "
+                        "global credit, waits on the node's chain and moves to the global chain "
+                        "once it holds the node's credit. An IO takes its whole length from the "
+                        "credit when it starts and gives it back per 4KB as its data leaves the 1815e")
+    p.add_argument("--kv-big-io-threshold", default="128KB",
+                   help="1815e request queue: requests of at least this size are big IOs")
+    p.add_argument("--kv-big-credit", default="8MB",
+                   help="1815e request queue: the global credit all big IOs of a 1815e share")
+    p.add_argument("--kv-queue-check", default="10us",
+                   help="1815e request queue: period of the thread that re-checks the queues")
+    p.add_argument("--kv-chain-credit", default="2MB",
+                   help="1815e request queue: credit each chain starts with (one chain per "
+                        "requester node, or per QP with --kv-cc)")
+    p.add_argument("--kv-credit-grow", default="128KB",
+                   help="scheme 1: bytes added to a QP's credit by the 1825 after --kv-grow-quiet "
+                        "without a CNP, carried to the 1815e on the next RDMA completion")
+    p.add_argument("--kv-cnp-window", default="400us",
+                   help="scheme 1: on a QP's CNP the 1825 sets the QP's credit to what it "
+                        "forwarded for that QP over this recent window (times --kv-cnp-factor, "
+                        "at least --kv-cnp-floor-wqes WQEs); must cover the SSD round trip")
+    p.add_argument("--kv-cnp-factor", default="1.0",
+                   help="scheme 1: multiplier on the QP's recent forwarded bytes")
+    p.add_argument("--kv-cnp-floor-wqes", type=int, default=1,
+                   help="scheme 1: credit after a CNP never drops below this many WQEs of the QP")
+    p.add_argument("--kv-grow-quiet", default="50us",
+                   help="scheme 1: once a QP has had no CNP for this long, its CQEs tell the "
+                        "1815e to grow the QP's credit again")
+    p.add_argument("--kv-batch-count", type=int, default=1,
+                   help="IOs named by one READ request header (a batch); the 1815e chains and "
+                        "credits each IO on its own")
+    p.add_argument("--kv-qps-per-port", type=int, default=1,
+                   help="QPs a requester spreads its reads to one (ASU port, priority) over, "
+                        "load balanced by fewest WQEs in flight")
     p.add_argument("--kv-cnp-interval", default="50us",
                    help="scheme 1 minimum interval between the CNPs the NPU sends for one QP")
     p.add_argument("--kv-max-retrans", type=int, default=100,
                    help="KV-push: consecutive re-reads of one task without any progress before "
                         "the requester stops retrying")
+    p.add_argument("--incast-phases", default="",
+                   help="incast: successive IO phases of one incast as 'SIZExCOUNT,...' per "
+                        "(NPU, ASU port), chained (a phase starts once the previous one "
+                        "completed), e.g. '1MBx8,64KBx128' = big IOs then small IOs; "
+                        "replaces --kv-bytes/--reads-per-asu")
+    p.add_argument("--incast-count", type=int, default=1,
+                   help="incast: number of such incasts each NPU runs concurrently")
+    p.add_argument("--shuffle-seed", type=int, default=None,
+                   help="incast: shuffle each NPU's read order with this seed instead of "
+                        "listing them grouped by ASU (KV blocks are hash-spread over the "
+                        "ASUs, so a requester's outstanding reads hit every ASU at a time)")
     p.add_argument("--pull-mode", action="store_true",
                    help="per-WQE 1825 pull: the 1825 grants CTP_PULL tokens to ASUs (one WQE "
                         "per token, re-issued once the granted WQE's data fully crosses the "
@@ -610,14 +721,45 @@ def main(argv):
                         task_id += 1
     else:
         task_id = 0
-        for npu_id in npu_ids:
+        # --incast-phases: one incast is successive IO phases (big IOs, then small IOs once
+        # the big ones completed); --incast-count such incasts run concurrently per NPU.
+        phases = []
+        if args.incast_phases:
+            for spec in args.incast_phases.split(","):
+                size, count = spec.lower().split("x")
+                phases.append((parse_bytes(size), int(count)))
+        for npu_idx, npu_id in enumerate(npu_ids):
             for asu_idx, asu_id in enumerate(asu_ids):
                 pri = priority_for_asu(asu_idx)
                 for port in range(asu_port_count):
-                    for _ in range(args.reads_per_asu):
-                        tf_rows.append([task_id, npu_id, asu_id, kv, "URMA_READ", pri, "10ns",
-                                        0, "", 0, port])
-                        task_id += 1
+                    if not phases:
+                        for _ in range(args.reads_per_asu):
+                            tf_rows.append([task_id, npu_id, asu_id, kv, "URMA_READ", pri, "10ns",
+                                            0, "", 0, port])
+                            task_id += 1
+                        continue
+                    for k in range(args.incast_count):
+                        for i, (size, count) in enumerate(phases):
+                            phase_id = 1 + (npu_idx * args.incast_count + k) * len(phases) + i
+                            dep = "" if i == 0 else str(phase_id - 1)
+                            for _ in range(count):
+                                tf_rows.append([task_id, npu_id, asu_id, size, "URMA_READ", pri,
+                                                "10ns", phase_id, dep, 0, port])
+                                task_id += 1
+
+    if args.shuffle_seed is not None and args.workload == "incast":
+        # Grouped by ASU, the first reads of every NPU all target ASU 0: a bounded per-VL
+        # request queue then engages the ASUs one after another instead of together.
+        rng = random.Random(args.shuffle_seed)
+        header, body = tf_rows[0], tf_rows[1:]
+        shuffled = []
+        for npu_id in npu_ids:
+            own = [row for row in body if row[1] == npu_id]
+            rng.shuffle(own)
+            shuffled.extend(own)
+        for task_id, row in enumerate(shuffled):
+            row[0] = task_id
+        tf_rows = [header] + shuffled
 
     def write_rows(name, rows):
         with open(os.path.join(args.output_dir, name), "w", newline="") as f:
@@ -655,17 +797,46 @@ def main(argv):
                                                   kv_reread_whole_tail="false" if args.kv_reread_holes else "true",
                                                   kv_max_retrans=args.kv_max_retrans,
                                                   kv_cc="true" if args.kv_cc else "false",
-                                                  kv_init_credit=parse_bytes(args.kv_init_credit),
-                                                  kv_max_credit=parse_bytes(args.kv_max_credit),
-                                                  kv_credit_ai=parse_bytes(args.kv_credit_ai),
-                                                  kv_credit_md=args.kv_credit_md,
+                                                  kv_pfc_bp="true" if args.kv_pfc_bp else "false",
+                                                  kv_asu_queue="true" if (args.kv_asu_queue or args.kv_cc) else "false",
+                                                  kv_cnp_window=args.kv_cnp_window,
+                                                  kv_cnp_factor=args.kv_cnp_factor,
+                                                  kv_grow_quiet=args.kv_grow_quiet,
+                                                  kv_cnp_floor_wqes=args.kv_cnp_floor_wqes,
+                                                  kv_big_io_threshold=parse_bytes(args.kv_big_io_threshold),
+                                                  kv_chain_credit=parse_bytes(args.kv_chain_credit),
+                                                  kv_big_credit=parse_bytes(args.kv_big_credit),
+                                                  kv_credit_grow=parse_bytes(args.kv_credit_grow),
+                                                  kv_ssd_read_unit=parse_bytes(args.kv_ssd_read_unit),
+                                                  kv_egress_io_burst=parse_bytes(args.kv_egress_io_burst),
+                                                  kv_chain_granularity=args.kv_chain_granularity.upper(),
+                                                  kv_credit_per_qp="true" if args.kv_credit_per_qp == "qp" else "false",
+                                                  kv_credit_incast="true" if args.kv_credit_incast else "false",
+                                                  kv_global_credit_dynamic="true" if args.kv_global_credit_dynamic else "false",
+                                                  kv_lane_pace_dynamic="true" if args.kv_lane_pace_dynamic else "false",
+                                                  kv_sink_cap_init_bps=parse_bw_gbps(args.kv_sink_cap_init) * 10**9,
+                                                  kv_sink_cap_max_bps=parse_bw_gbps(args.kv_sink_cap_max) * 10**9,
+                                                  kv_sink_cap_step_bps=parse_bw_gbps(args.kv_sink_cap_step) * 10**9,
+                                                  kv_lane_rate_bps=(parse_bw_gbps(args.kv_lane_rate) * 10**9) if args.kv_lane_rate != "0" else 0,
+                                                  kv_lane_burst=parse_bytes(args.kv_lane_burst),
+                                                  kv_lane_share_bps=parse_bw_gbps(args.kv_lane_share) * 10**9,
+                                                  kv_credit_time=args.kv_credit_time,
+                                                  kv_queue_check=args.kv_queue_check,
                                                   kv_cnp_interval=args.kv_cnp_interval,
+                                                  kv_qps_per_port=args.kv_qps_per_port,
+                                                  kv_batch_count=args.kv_batch_count,
+                                                  kv_reread_enabled="true" if (not args.kv_pfc_bp or args.kv_keep_reread) else "false",
                                                   ssd_read_latency=args.ssd_read_latency,
                                                   ssd_write_latency=args.ssd_write_latency,
-                                                  ssd_bandwidth=scale_bandwidth(args.ssd_bandwidth,
-                                                                               args.ssd_count),
-                                                  ssd_queue_count=args.ssd_queue_count,
-                                                  shared_pool_bytes=args.shared_pool_bytes,
+                                                  ssd_bandwidth=args.ssd_bandwidth,
+                                                  ssd_count=args.ssd_count,
+                                                  ssd_lanes=args.ssd_lanes,
+                                                  ssd_latency_sigma=args.ssd_latency_sigma,
+                                                  ssd_bandwidth_sigma=args.ssd_bandwidth_sigma,
+                                                   shared_pool_bytes=args.shared_pool_bytes,
+                                                   pfc_alpha_shift=args.pfc_alpha_shift,
+                                                   headroom_bytes=(parse_bytes(args.headroom_bytes) if args.headroom_bytes
+                                                                   else args.npu_count * 1048576),
                                                   union_kmin=args.union_kmin,
                                                   union_kmax=args.union_kmax,
                                                   union_pmax=args.union_pmax,

@@ -193,6 +193,8 @@ public:
     void CreateNode(const std::string &filename);
 
     void CreateNode(const std::vector<UbStructuredNodeConfig>& nodes);
+    void CreateNode(const std::vector<UbStructuredNodeConfig>& nodes,
+                    const std::vector<UbStructuredLinkConfig>& links);
 
     // Loads traffic records and initializes phase-dependency state in UbTrafficGen.
     std::vector<TrafficRecord> LoadTrafficConfig(const std::string &filename);
@@ -304,6 +306,15 @@ public:
                                              const std::vector<int32_t>& creditCells,
                                              uint32_t creditCellBytes);
 
+    /** SSD model: one row per served request (sojourn time inside the SSD and the queue depth
+     *  it arrived at) in runlog/SsdTrace_node_<id>.csv. */
+    static void SsdServiceNotify(uint32_t nodeId,
+                                 uint32_t ssd,
+                                 uint64_t bytes,
+                                 uint64_t sojournPs,
+                                 uint32_t depth,
+                                 uint32_t task);
+
     static void CbfcCreditLevelNotify(uint32_t nodeId,
                                       uint32_t portId,
                                       const std::string& reason,
@@ -379,6 +390,7 @@ public:
     static bool IsTraceEnabled();
 
     static bool IsFlowControlTraceEnabled();
+    static bool IsSsdTraceEnabled();
 
     static bool IsCongestionControlTraceEnabled();
 
@@ -627,6 +639,22 @@ private:
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
 
+    ns3::GlobalValue g_kv_pfc_bp =
+        ns3::GlobalValue("UB_KV_PFC_BP",
+                         "KV-push: a PFC pause at the 1825 stops its RoCE egress for that VL and "
+                         "the doorbells of the QPs it carries, and CBFC credit backpressures "
+                         "1815e <-> union <-> 1825 (the union and the 1815e keep their credit).",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
+    ns3::GlobalValue g_kv_asu_queue =
+        ns3::GlobalValue("UB_KV_ASU_QUEUE",
+                         "KV-push 1815e request queue: the ASU holds doorbelled requests in a "
+                         "per-client small-IO queue or the global big-IO queue, and reads a WQE "
+                         "from the SSD only as the 1825 hands back credit for it (chunk by chunk).",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
     ns3::GlobalValue g_pull_mode =
         ns3::GlobalValue("UB_PULL_MODE",
                          "Enable per-WQE 1825 pull (also unbounds 1815e-side CBFC credit).",
@@ -709,6 +737,12 @@ private:
     ns3::GlobalValue g_congestion_control_trace_enable =
     ns3::GlobalValue("UB_CONGESTION_CONTROL_TRACE_ENABLE",
                      "Enable algorithm-emitted congestion-control traces such as DCQCN/CAQM trace files.",
+                     ns3::BooleanValue(false),
+                     ns3::MakeBooleanChecker());
+
+    ns3::GlobalValue g_ssd_trace_enable =
+    ns3::GlobalValue("UB_SSD_TRACE_ENABLE",
+                     "Enable the ASU SSD model's per-request service trace (SsdTrace_* files).",
                      ns3::BooleanValue(false),
                      ns3::MakeBooleanChecker());
 
@@ -920,6 +954,17 @@ private:
     static void DagWqeTaskStartsNotify(uint32_t nodeId, uint32_t jettyNum, uint32_t taskId);
 
     static void DagWqeTaskCompletesNotify(uint32_t nodeId, uint32_t jettyNum, uint32_t taskId);
+    static void KvTaskCompletesNotify(uint32_t nodeId,
+                                      uint32_t taskId,
+                                      uint32_t qpn,
+                                      uint32_t bytes,
+                                      uint64_t startPs,
+                                      uint32_t rereads);
+    static void KvTaskRereadNotify(uint32_t nodeId,
+                                   uint32_t taskId,
+                                   uint32_t qpn,
+                                   uint32_t fromSeq,
+                                   uint32_t endSeq);
 
     static void PortTxNotify(uint32_t nodeId, uint32_t portId, uint32_t size);
 

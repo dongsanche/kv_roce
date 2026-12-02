@@ -243,6 +243,14 @@ public:
     {
     }
 
+    /**
+     * @brief An egress queue just ran empty: a subclass that feeds it directly (not through
+     *        the allocator's VOQs) refills it here.
+     */
+    virtual void OnEgressQueueDrained(Ptr<UbPort> port)
+    {
+    }
+
 protected:
     UbPacketType_t GetPacketType(Ptr<Packet> packet);
 
