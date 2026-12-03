@@ -68,6 +68,7 @@ public:
         // {bytes from the read start, length}. Each unit leaves on its own, as soon as it is
         // back (the IO's units are not merged).
         std::deque<std::pair<uint64_t, uint64_t>> ready;
+        bool unitCharged{false}; // KvChargePerUnit: the head ready unit holds its credit
         uint32_t unitsTotal{0};  // SSD units of the current read of this IO
         uint32_t unitsPushed{0}; // units pushed to the fabric
     };
@@ -106,6 +107,10 @@ public:
     // Request queue: one credit and one chain (first in, first out) per chain (node or QP). An
     // IO takes its whole length from the credit when it starts and holds it until the 1825 has
     // acknowledged its data to the requester (per 4KB unit); the 1825 may resize the credit.
+    // With KvChargePerUnit the IO takes one unit when it starts and one more per unit as its
+    // units leave, so the credit may be smaller than the IO, down to nothing.
+    // With per-QP chains every IO also takes the requester node's credit (KvChainCreditBytes):
+    // the node's total stays the limit, the QP chains only share it out.
     struct KvChain
     {
         int64_t total{-1};       // credit size (bytes); -1 = the configured default is not applied yet
@@ -118,6 +123,15 @@ public:
     uint64_t KvChainKey(uint32_t requester, uint32_t qpn);
     int64_t& KvBigFree();
     int64_t& KvChainFree(uint64_t key);
+    // The requester node's free credit: with per-QP chains a separate pool of KvChainCreditBytes,
+    // otherwise the node's own chain.
+    int64_t& KvNodeFree(uint32_t requester);
+    // Credit an IO needs before it starts: its whole length, or with KvChargePerUnit one 4KB unit
+    // (every unit then takes its own credit from the chain when it leaves).
+    uint64_t KvStartCredit(const KvReq& req) const;
+    // KvChargePerUnit: take one unit's credit for a push; false = the credit is short right now.
+    bool KvChargeUnit(const KvPushTask& push, uint64_t bytes);
+    void KvPumpStarved();
     void KvEnqueue(const KvReq& req);
     void KvStartRead(const KvReq& req);
     void KvReturnCredit(const KvAckRecord& record, uint64_t bytes);
@@ -138,7 +152,10 @@ public:
     std::map<uint64_t, KvAckRecord> m_kvAckRecords; // IOs whose data is pushed but not acknowledged
     std::multimap<uint32_t, uint64_t> m_kvAckByTask; // taskId -> records of the request
     uint64_t m_kvAckNextId{0};                      // serial of the next KvAckRecord
-    std::map<uint64_t, KvChain> m_kvChains; // requester node, or (requester, QPN) with scheme 1
+    std::map<uint64_t, KvChain> m_kvChains; // requester node, or (requester, QPN) per QP
+    std::map<uint32_t, int64_t> m_kvNodeFree; // per-QP chains: requester node -> free bytes (created with KvChainCreditBytes)
+    std::deque<uint64_t> m_kvWaiting;         // per-QP chains: keys with queued IOs, each once, oldest first
+    std::set<uint64_t> m_kvStarved;           // KvChargePerUnit: pushes with a unit waiting for credit
     std::deque<KvReq> m_kvBigQ;           // big IOs holding their node credit, waiting for the global credit
     int64_t m_kvBigTotal{-1};             // global big-IO credit size; -1 = the configured default is not applied yet
     int64_t m_kvBigFree{0};               // part of it no running big IO holds
@@ -151,6 +168,7 @@ public:
     uint64_t m_kvSsdReadUnitBytes{4096};
     uint64_t m_kvEgressIoBurstBytes{2 * 1024 * 1024};
     bool m_kvEgressIoBurstApplied{false};
+    bool m_kvChargePerUnit{false};
     Time m_kvQueueCheckInterval{MicroSeconds(10)};
 
     static TypeId GetTypeId();

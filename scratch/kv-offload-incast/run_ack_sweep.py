@@ -108,6 +108,8 @@ def main(argv):
     p.add_argument("--npu-count", type=int, default=8)
     p.add_argument("--extra", action="append", default=[], help="more gen_case.py arguments")
     p.add_argument("--keep", action="store_true", help="keep the cases and their runlogs")
+    p.add_argument("--keep-runlog", action="store_true",
+                   help="keep each run's runlog/ (trace files; needs --keep to keep the case)")
     p.add_argument("--timeout", type=int, default=900, help="wall-clock limit of one run, seconds")
     args = p.parse_args(argv)
 
@@ -142,7 +144,8 @@ def main(argv):
                     if "Runtime packet drops" in line:
                         drops = line.split("]")[-1].strip()
             results[v].append((name, f"rc={rc} wall {wall:.0f}s {drops} | " + report(case_dir)))
-            shutil.rmtree(os.path.join(case_dir, "runlog"), ignore_errors=True)
+            if not args.keep_runlog:
+                shutil.rmtree(os.path.join(case_dir, "runlog"), ignore_errors=True)
             shutil.rmtree(os.path.join(case_dir, "output"), ignore_errors=True)
         if not args.keep:
             shutil.rmtree(case_dir, ignore_errors=True)

@@ -64,10 +64,13 @@ default ns3::UbDpu::KvCnpWindow "{kv_cnp_window}"
 default ns3::UbDpu::KvCnpFactor "{kv_cnp_factor}"
 default ns3::UbDpu::KvGrowQuiet "{kv_grow_quiet}"
 default ns3::UbDpu::KvCnpFloorWqes "{kv_cnp_floor_wqes}"
+default ns3::UbDpu::KvCnpFloorUnitBytes "{kv_cnp_floor_unit}"
+default ns3::UbDpu::KvPfcCreditFactor "{kv_pfc_credit_factor}"
 default ns3::UbDpu::KvQpCreditCapBytes "{kv_chain_credit}"
 default ns3::UbDpu::KvCreditGrowBytes "{kv_credit_grow}"
 default ns3::UbController::KvBigIoThresholdBytes "{kv_big_io_threshold}"
 default ns3::UbController::KvChainCreditBytes "{kv_chain_credit}"
+default ns3::UbController::KvChargePerUnit "{kv_charge_per_unit}"
 default ns3::UbController::KvBigCreditBytes "{kv_big_credit}"
 default ns3::UbController::KvSsdReadUnitBytes "{kv_ssd_read_unit}"
 default ns3::UbController::KvEgressIoBurstBytes "{kv_egress_io_burst}"
@@ -76,6 +79,9 @@ default ns3::UbDpu::KvCreditPerQp "{kv_credit_per_qp}"
 default ns3::UbDpu::KvCreditIncast "{kv_credit_incast}"
 default ns3::UbDpu::KvGlobalCreditDynamic "{kv_global_credit_dynamic}"
 default ns3::UbDpu::KvLanePaceDynamic "{kv_lane_pace_dynamic}"
+default ns3::UbDpu::KvEgressVlCount "{kv_egress_vl_count}"
+default ns3::UbDpu::KvEgressVlMode "{kv_egress_vl_map}"
+default ns3::UbDpu::KvEgressVlBase "{kv_egress_vl_base}"
 default ns3::UbDpu::KvSinkCapInitBps "{kv_sink_cap_init_bps}"
 default ns3::UbDpu::KvSinkCapMaxBps "{kv_sink_cap_max_bps}"
 default ns3::UbDpu::KvSinkCapStepBps "{kv_sink_cap_step_bps}"
@@ -464,9 +470,19 @@ def main(argv):
                         "frame already received beyond the contiguous prefix) instead of the "
                         "default whole tail")
     p.add_argument("--kv-chain-granularity", default="node", choices=["node", "qp"],
-                   help="1815e chains and credits: one per requester node, or per QP")
+                   help="1815e chains: one per requester node, or one per QP; per QP the chains "
+                        "share the node's --kv-chain-credit (one IO per chain a pass)")
     p.add_argument("--kv-credit-per-qp", default="node", choices=["node", "qp"],
                    help="scheme 1: the 1825 computes one credit per QP, or one per requester node")
+    p.add_argument("--kv-egress-vl-count", type=int, default=1,
+                   help="1825 RoCE egress: spread the data over this many egress VLs (one queue per "
+                        "(RoCE port, egress VL), refilled round-robin); 1 = the request's VL")
+    p.add_argument("--kv-egress-vl-map", default="qp", choices=["qp", "npu"],
+                   help="1825 RoCE egress: what picks a frame's egress VL: qp spreads every "
+                        "requester's QPs over the VLs (requesters share each VL); npu gives each "
+                        "group of requesters its own VL")
+    p.add_argument("--kv-egress-vl-base", type=int, default=1,
+                   help="1825 RoCE egress: first egress VL of the requester groups")
     p.add_argument("--kv-lane-pace-dynamic", action="store_true",
                    help="1825 RoCE egress: pace each lane to its sink's cap over the sink's lanes "
                         "with backlog here (cap halves on a PFC pause, grows back when quiet)")
@@ -491,6 +507,10 @@ def main(argv):
                    help="scheme 1 (--kv-credit-incast): sink rate / lanes feeding it")
     p.add_argument("--kv-credit-time", default="600us",
                    help="scheme 1 (--kv-credit-incast): time of flight the credit covers")
+    p.add_argument("--kv-charge-per-unit", action="store_true",
+                   help="1815e request queue: an IO takes its credit one 4KB unit at a time instead "
+                        "of its whole length, so the credit may be smaller than an IO (down to "
+                        "nothing) and bounds each chain's unacknowledged bytes")
     p.add_argument("--kv-cc", action="store_true",
                    help="KV-push congestion scheme 1: the NPU echoes CNPs for FECN-marked data, "
                         "the 1825 turns them into a per-QP byte credit carried on the CQE, and "
@@ -521,19 +541,29 @@ def main(argv):
     p.add_argument("--kv-queue-check", default="10us",
                    help="1815e request queue: period of the thread that re-checks the queues")
     p.add_argument("--kv-chain-credit", default="2MB",
-                   help="1815e request queue: credit each chain starts with (one chain per "
-                        "requester node, or per QP with --kv-cc)")
+                   help="1815e request queue: credit each node's IOs hold at most (one chain per "
+                        "requester node; per QP the chains share it)")
     p.add_argument("--kv-credit-grow", default="128KB",
                    help="scheme 1: bytes added to a QP's credit by the 1825 after --kv-grow-quiet "
                         "without a CNP, carried to the 1815e on the next RDMA completion")
     p.add_argument("--kv-cnp-window", default="400us",
                    help="scheme 1: on a QP's CNP the 1825 sets the QP's credit to what it "
                         "forwarded for that QP over this recent window (times --kv-cnp-factor, "
-                        "at least --kv-cnp-floor-wqes WQEs); must cover the SSD round trip")
+                        "at least --kv-cnp-floor-wqes WQEs, at most --kv-chain-credit); must cover "
+                        "the SSD round trip")
     p.add_argument("--kv-cnp-factor", default="1.0",
                    help="scheme 1: multiplier on the QP's recent forwarded bytes")
     p.add_argument("--kv-cnp-floor-wqes", type=int, default=1,
-                   help="scheme 1: credit after a CNP never drops below this many WQEs of the QP")
+                   help="scheme 1: credit after a CNP never drops below this many WQEs of the IO "
+                        "the QP is pushing")
+    p.add_argument("--kv-pfc-credit-factor", default="0",
+                   help="scheme 1: when the RoCE side PFC-pauses one of the 1825's egress (port, "
+                        "VL), every requester with credit on it keeps this share of its current "
+                        "credit at once (0 = off); smaller = pressed harder than on a CNP")
+    p.add_argument("--kv-cnp-floor-unit", default="0",
+                   help="scheme 1: size of what one step of --kv-cnp-floor-wqes covers, bytes "
+                        "(0 = one whole WQE). Set it to 4KB with --kv-charge-per-unit so a QP's "
+                        "credit may be pressed down to a few 4KB units")
     p.add_argument("--kv-grow-quiet", default="50us",
                    help="scheme 1: once a QP has had no CNP for this long, its CQEs tell the "
                         "1815e to grow the QP's credit again")
@@ -810,8 +840,11 @@ def main(argv):
                                                   kv_cnp_factor=args.kv_cnp_factor,
                                                   kv_grow_quiet=args.kv_grow_quiet,
                                                   kv_cnp_floor_wqes=args.kv_cnp_floor_wqes,
+                                                  kv_cnp_floor_unit=parse_bytes(args.kv_cnp_floor_unit),
+                                                  kv_pfc_credit_factor=args.kv_pfc_credit_factor,
                                                   kv_big_io_threshold=parse_bytes(args.kv_big_io_threshold),
                                                   kv_chain_credit=parse_bytes(args.kv_chain_credit),
+                                                  kv_charge_per_unit="true" if args.kv_charge_per_unit else "false",
                                                   kv_big_credit=parse_bytes(args.kv_big_credit),
                                                   kv_credit_grow=parse_bytes(args.kv_credit_grow),
                                                   kv_ssd_read_unit=parse_bytes(args.kv_ssd_read_unit),
@@ -821,6 +854,9 @@ def main(argv):
                                                   kv_credit_incast="true" if args.kv_credit_incast else "false",
                                                   kv_global_credit_dynamic="true" if args.kv_global_credit_dynamic else "false",
                                                   kv_lane_pace_dynamic="true" if args.kv_lane_pace_dynamic else "false",
+                                                  kv_egress_vl_count=args.kv_egress_vl_count,
+                                                  kv_egress_vl_map=args.kv_egress_vl_map.upper(),
+                                                  kv_egress_vl_base=args.kv_egress_vl_base,
                                                   kv_sink_cap_init_bps=parse_bw_gbps(args.kv_sink_cap_init) * 10**9,
                                                   kv_sink_cap_max_bps=parse_bw_gbps(args.kv_sink_cap_max) * 10**9,
                                                   kv_sink_cap_step_bps=parse_bw_gbps(args.kv_sink_cap_step) * 10**9,

@@ -49,6 +49,12 @@ class UbDpu : public UbSwitch
         TRANSPARENT = 0,
         RP = 1,
     };
+    // 1825 RoCE egress with more than one egress VL: what picks a frame's egress VL.
+    enum class KvEgressVlMode : uint8_t
+    {
+        KV_EGRESS_VL_QP = 0,   // the QP: every requester's QPs are spread over all egress VLs
+        KV_EGRESS_VL_NPU = 1,  // the requester node: one egress VL per group of requesters
+    };
 
     UbDpu();
     ~UbDpu() override;
@@ -112,6 +118,7 @@ class UbDpu : public UbSwitch
         uint32_t srcNode{0}; // data frames: the ASU that pushed them
         uint64_t kvBytes{0}; // data frames: payload bytes
         uint32_t kvAsu{0};   // READ_REQ: the 1815e the request goes to
+        uint8_t kvUbVl{0};   // data frames: the VL they arrived on from the 1815e (their CBFC credit)
     };
 
     struct DpuFlowState
@@ -152,12 +159,11 @@ class UbDpu : public UbSwitch
      *
      * requests: the 1825's per-VL request queue (NPU read/write requests): one FIFO per QP,
      *           served round-robin, one WQE per QP per turn.
-     * pending : the per-VL receive buffer -- doorbelled data that has arrived but not yet
-     *           reached the RoCE wire.
      * reserved: bytes of doorbelled-but-not-yet-forwarded WQEs. A request is doorbelled only
      *           when the receive buffer can absorb the WHOLE WQE (doorbell == permission to
      *           push the entire request; there is no mid-WQE pacing), so `reserved` is the
-     *           only backlog bound and it never exceeds the buffer.
+     *           only backlog bound and it never exceeds the buffer. The doorbelled data itself
+     *           waits in the egress lanes (m_kvLanes) until it reaches the RoCE wire.
      */
     struct KvVlState
     {
@@ -168,15 +174,21 @@ class UbDpu : public UbSwitch
         std::map<uint32_t, KvQpQueue> requests; // QPN -> its WQEs
         uint32_t queuedRequests{0};
         uint32_t lastServedQpn{0};
-        std::map<uint32_t, std::queue<PendingPacket>> pending; // RoCE egress port -> {packet, ...}
         uint64_t reservedBytes{0};
     };
     std::map<uint8_t, KvVlState> m_kvVl;
+    // RoCE egress lanes: (RoCE port, egress VL) -> doorbelled data that arrived, in push order.
+    // The egress VL is the request's VL, or with KvEgressVlCount > 1 it is picked per QP (every
+    // requester keeps sharing each egress VL with the others) or per requester node.
+    std::map<std::pair<uint32_t, uint8_t>, std::deque<PendingPacket>> m_kvLanes;
+    std::map<uint64_t, uint32_t> m_kvEgressIndex; // QP, or requester node -> index of its egress VL
+    KvEgressVlMode m_kvEgressVlMode{KvEgressVlMode::KV_EGRESS_VL_QP};
+    uint8_t KvEgressVl(uint32_t npu, uint32_t qpn, uint8_t vl);
     // Scheme 1: what the 1825 keeps per QP to size the QP's credit at the 1815e.
     struct KvQpCredit
     {
         bool known{false};               // a WQE of this QP was doorbelled
-        uint64_t wqeLength{0};           // longest WQE seen: the floor of the credit
+        uint64_t wqeLength{0};           // the QP's current WQE: the floor of the credit is so many of it
         std::array<uint64_t, 8> window{}; // bytes forwarded to the RoCE side per window slice
         Time windowStart{0};             // start of the oldest slice
         Time lastCnp{0};
@@ -185,6 +197,13 @@ class UbDpu : public UbSwitch
         uint64_t recent{0};  // bytes forwarded in the window (active QPs of a lane are counted by it)
         uint32_t lanePort{0}; // the RoCE port this QP's data leaves on
         uint8_t laneVl{0};
+        // A PFC pause of that (RoCE port, VL) presses the credit at once (KvPfcCreditFactor):
+        // the credit then goes straight to the 1815e on these.
+        uint32_t rocePort{0};
+        uint32_t asuNode{0};
+        uint32_t asuPort{0};
+        uint8_t ubVl{0};
+        uint32_t lastQpn{0};
     };
     static constexpr size_t KV_WINDOW_SLICES = 8;
     std::map<uint64_t, KvQpCredit> m_kvQpCredit;        // (requester, QPN) -> scheme 1 state
@@ -228,13 +247,32 @@ class UbDpu : public UbSwitch
     std::map<uint64_t, std::pair<uint32_t, uint32_t>> m_kvQpAsu; // (requester, QPN) -> {1815e, its UB port}
     // Scheme 1 with a dynamic global credit: tells an 1815e the new size of its global big-IO
     // credit (KV_CREDIT, qpn = UB_KV_CREDIT_GLOBAL).
-    void SendKvCredit(uint32_t ubPort,
+    bool SendKvCredit(uint32_t ubPort,
                       uint8_t vl,
                       uint32_t asuNode,
                       uint32_t requester,
                       uint32_t qpn,
                       bool withCredit,
                       uint64_t credit);
+    // Credit words whose UB egress had no room: one per QP, replaced by a newer one.
+    struct KvCreditPending
+    {
+        uint32_t ubPort{0};
+        uint8_t vl{0};
+        uint32_t asuNode{0};
+        uint32_t requester{0};
+        uint32_t qpn{0};
+        uint64_t credit{0};
+    };
+    std::map<uint64_t, KvCreditPending> m_kvCreditPending; // (1815e, requester, QPN) -> word
+    void QueueKvCredit(uint32_t ubPort,
+                       uint8_t vl,
+                       uint32_t asuNode,
+                       uint32_t requester,
+                       uint32_t qpn,
+                       uint64_t credit);
+    void FlushKvCredits();
+    bool m_kvFlushingCredits{false};
     void RecomputeKvQpCredit();
     static void KvWindowAdd(std::array<uint64_t, KV_WINDOW_SLICES>& window,
                            Time& windowStart,
@@ -253,6 +291,8 @@ class UbDpu : public UbSwitch
                           uint32_t ubPort);
     bool DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPort) override;
     void TryKvDoorbell(uint8_t vl);
+    void TryKvDoorbells();
+    // RoCE egress: one lane per (RoCE port, egress VL), refilled one frame per lane per turn.
     void TrySendKv(uint8_t vl);
     void OnEgressQueueDrained(Ptr<UbPort> port) override;
     bool ForwardKvFrame(uint32_t portId, uint8_t vl);
@@ -275,8 +315,14 @@ class UbDpu : public UbSwitch
     Time m_kvCnpWindow{MicroSeconds(400)};
     uint64_t m_roceEgressBytes{2 * 4140};
     double m_kvCnpFactor{1.0};
+    double m_kvPfcCreditFactor{0.0}; // 0 = a PFC pause does not press the credit
+    // Scheme 1: a PFC pause of (port, vl) presses the credits of the requesters it holds.
+    void KvPressOnPfcPause(uint32_t portId, uint8_t vl);
     Time m_kvGrowQuiet{MicroSeconds(50)};
     uint32_t m_kvCnpFloorWqes{1};
+    uint64_t m_kvCnpFloorUnitBytes{0}; // size of one floor step; 0 = the QP's WQE
+    // Scheme 1: the least credit a QP may have after a CNP.
+    uint64_t KvCnpFloorBytes(const KvQpCredit& qp) const;
     uint64_t m_kvQpCreditCapBytes{2 * 1024 * 1024};
     uint64_t m_kvCreditGrowBytes{128 * 1024};
     bool m_kvCreditPerQp{true};
@@ -299,8 +345,11 @@ class UbDpu : public UbSwitch
         Time last{0};
     };
     std::map<std::pair<uint32_t, uint8_t>, KvLanePacer> m_kvLanePacer;
-    std::map<uint8_t, EventId> m_kvPaceEvent;
+    std::map<std::pair<uint32_t, uint8_t>, EventId> m_kvPaceEvent; // (port, VL) -> paced retry
     bool KvLaneToken(uint32_t port, uint8_t vl, uint32_t bytes);
+    void ScheduleKvLaneRetry(uint32_t port, uint8_t vl, Time delay);
+    uint32_t m_kvEgressVlCount{1};
+    uint32_t m_kvEgressVlBase{1};
     uint64_t m_kvLaneRateBps{0};        // 0 = uncapped (work-conserving)
     uint64_t m_kvLaneBurstBytes{32 * 1024};
     uint64_t m_kvLaneShareBps{50ull * 1000 * 1000 * 1000}; // sink rate / lanes per sink (200G / 4)

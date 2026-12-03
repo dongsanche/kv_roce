@@ -73,9 +73,20 @@ TypeId UbController::GetTypeId()
                            UintegerValue(2 * 1024 * 1024),
                            MakeUintegerAccessor(&UbController::m_kvEgressIoBurstBytes),
                            MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvChargePerUnit",
+                          "1815e request queue: an IO takes its credit one 4KB unit at a time (one "
+                          "unit to start, one more per unit as its units leave) instead of its "
+                          "whole length when it starts. The credit then bounds the IO's "
+                          "unacknowledged bytes (credit / round trip paces it) and may be smaller "
+                          "than the IO, down to nothing: an IO whose credit is used up waits with "
+                          "its next unit until the 1825 acknowledges earlier units.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&UbController::m_kvChargePerUnit),
+                          MakeBooleanChecker())
             .AddAttribute("KvChainGranularity",
                            "1815e request queue: one chain and one credit per requester node, or "
-                           "per (requester, QPN). Independent of whether the 1825 resizes credits.",
+                           "one chain per (requester, QPN) sharing the node's KvChainCreditBytes "
+                           "(one IO per chain per pass). Independent of whether the 1825 resizes credits.",
                            EnumValue(KV_CHAIN_NODE),
                            MakeEnumAccessor<KvChainGranularity>(&UbController::m_kvChainGranularity),
                            MakeEnumChecker(KV_CHAIN_NODE, "NODE",
@@ -1013,33 +1024,69 @@ UbController::KvChainFree(uint64_t key)
     return chain.free;
 }
 
+int64_t&
+UbController::KvNodeFree(uint32_t requester)
+{
+    // Per-QP chains share one pool of the node's credit; with one chain per node that chain is the pool.
+    if (m_kvChainGranularity == KV_CHAIN_QP)
+    {
+        auto it = m_kvNodeFree.find(requester);
+        if (it == m_kvNodeFree.end())
+        {
+            it = m_kvNodeFree.emplace(requester, static_cast<int64_t>(m_kvChainCreditBytes)).first;
+        }
+        return it->second;
+    }
+    return KvChainFree(requester);
+}
+
 void
 UbController::KvEnqueue(const KvReq& req)
 {
     const uint64_t key = KvChainKey(req.client, req.qpn);
     int64_t& node = KvChainFree(key);
-    if (m_kvChains[key].total < static_cast<int64_t>(req.length))
+    const uint64_t needed = KvStartCredit(req);
+    // Whole-IO charging: a chain's credit never stays below one WQE of an IO waiting on it.
+    // Per-unit charging: one unit is enough to start, the IO's credit may be any size.
+    if (!m_kvChargePerUnit && m_kvChains[key].total < static_cast<int64_t>(needed))
     {
-        // A chain's credit never stays below one WQE of an IO waiting on it.
-        node += static_cast<int64_t>(req.length) - m_kvChains[key].total;
-        m_kvChains[key].total = static_cast<int64_t>(req.length);
+        node += static_cast<int64_t>(needed) - m_kvChains[key].total;
+        m_kvChains[key].total = static_cast<int64_t>(needed);
     }
-    int64_t* big = req.length >= m_kvBigIoThresholdBytes ? &KvBigFree() : nullptr;
-    // Enough credit: charge it and read at once. A small IO needs its node's credit, a big IO
-    // that and the global credit.
-    if (node >= static_cast<int64_t>(req.length) &&
-        (big == nullptr || *big >= static_cast<int64_t>(req.length)))
+    // Per-unit charging: a big IO takes the global credit per unit too, not at its start.
+    const bool bigAtStart = !m_kvChargePerUnit && req.length >= m_kvBigIoThresholdBytes;
+    int64_t* big = bigAtStart ? &KvBigFree() : nullptr;
+    int64_t* pool = m_kvChainGranularity == KV_CHAIN_QP ? &KvNodeFree(req.client) : nullptr;
+    // Enough credit: charge it and read at once. A small IO needs its chain's credit (and its
+    // node's, with per-QP chains), a big IO those and the global credit.
+    if (node >= static_cast<int64_t>(needed) &&
+        (pool == nullptr || *pool >= static_cast<int64_t>(needed)) &&
+        (big == nullptr || *big >= static_cast<int64_t>(needed)))
     {
-        node -= static_cast<int64_t>(req.length);
-        if (big != nullptr)
+        // Per-unit charging only tests that one unit is free here: every unit is charged when
+        // it leaves (KvChargeUnit) and given back when the 1825 acknowledges it.
+        if (!m_kvChargePerUnit)
         {
-            *big -= static_cast<int64_t>(req.length);
+            node -= static_cast<int64_t>(needed);
+            if (pool != nullptr)
+            {
+                *pool -= static_cast<int64_t>(needed);
+            }
+            if (big != nullptr)
+            {
+                *big -= static_cast<int64_t>(needed);
+            }
         }
         KvStartRead(req);
         return;
     }
-    // Otherwise it waits on its node's chain, uncharged.
-    m_kvChains[KvChainKey(req.client, req.qpn)].chain.push_back(req);
+    // Otherwise it waits on its chain, uncharged.
+    KvChain& chain = m_kvChains[key];
+    if (m_kvChainGranularity == KV_CHAIN_QP && chain.chain.empty())
+    {
+        m_kvWaiting.push_back(key);
+    }
+    chain.chain.push_back(req);
     KvScheduleCheck();
 }
 
@@ -1117,28 +1164,46 @@ UbController::KvDequeue()
             KvStartRead(head);
             progress = true;
         }
-        // Node chains, first in first out. A small IO needs its node's credit. A big IO needs
-        // both credits: with the node's credit but not the global one it takes the node's credit
-        // and moves on to the global chain; without the node's credit it stays and holds the chain.
-        for (auto& entry : m_kvChains)
+        // Node chains, first in, first out. A small IO needs its chain's credit (and its node's,
+        // with per-QP chains). A big IO needs those and the global credit: with the node's credit
+        // but not the global one it takes the node's credit and moves on to the global chain;
+        // without the node's credit it stays and holds the chain.
+        if (m_kvChainGranularity == KV_CHAIN_QP)
         {
-            int64_t& node = entry.second.free;
-            while (!entry.second.chain.empty())
+            // Per-QP chains share the node's credit. Each chain with queued IOs is tried once a
+            // pass and starts at most one IO, then goes to the back: no chain spends what the
+            // others wait for, and a chain short of its own credit holds none of the others up.
+            for (size_t tries = m_kvWaiting.size(); tries > 0 && !m_kvWaiting.empty(); --tries)
             {
-                const KvReq head = entry.second.chain.front();
-                const bool big = head.length >= m_kvBigIoThresholdBytes;
-                if (entry.second.total < static_cast<int64_t>(head.length))
+                const uint64_t key = m_kvWaiting.front();
+                m_kvWaiting.pop_front();
+                KvChain& chain = m_kvChains[key];
+                const KvReq head = chain.chain.front();
+                const uint64_t needed = KvStartCredit(head);
+                const bool big = !m_kvChargePerUnit && head.length >= m_kvBigIoThresholdBytes;
+                // Whole-IO charging: a resize never strands an IO, the chain's credit covers at
+                // least one of its WQEs. Per-unit charging needs one unit, so nothing to raise.
+                if (!m_kvChargePerUnit && chain.total < static_cast<int64_t>(needed))
                 {
-                    // A resize never strands an IO: the chain's credit covers at least one of its WQEs.
-                    node += static_cast<int64_t>(head.length) - entry.second.total;
-                    entry.second.total = static_cast<int64_t>(head.length);
+                    chain.free += static_cast<int64_t>(needed) - chain.total;
+                    chain.total = static_cast<int64_t>(needed);
                 }
-                if (node < static_cast<int64_t>(head.length))
+                int64_t& pool = KvNodeFree(head.client);
+                if (chain.free < static_cast<int64_t>(needed) || pool < static_cast<int64_t>(needed))
                 {
-                    break;
+                    m_kvWaiting.push_back(key);
+                    continue;
                 }
-                entry.second.chain.pop_front();
-                node -= static_cast<int64_t>(head.length);
+                chain.chain.pop_front();
+                if (!m_kvChargePerUnit)
+                {
+                    chain.free -= static_cast<int64_t>(needed);
+                    pool -= static_cast<int64_t>(needed);
+                }
+                if (!chain.chain.empty())
+                {
+                    m_kvWaiting.push_back(key);
+                }
                 if (big && KvBigFree() < static_cast<int64_t>(head.length))
                 {
                     KvReq moved = head;
@@ -1156,6 +1221,50 @@ UbController::KvDequeue()
                 progress = true;
             }
         }
+        else
+        {
+            for (auto& entry : m_kvChains)
+            {
+                int64_t& node = entry.second.free;
+                while (!entry.second.chain.empty())
+                {
+                    const KvReq head = entry.second.chain.front();
+                    const uint64_t needed = KvStartCredit(head);
+                    const bool big = !m_kvChargePerUnit && head.length >= m_kvBigIoThresholdBytes;
+                    // Whole-IO charging: a resize never strands an IO, the chain's credit covers
+                    // at least one of its WQEs. Per-unit charging needs one unit only.
+                    if (!m_kvChargePerUnit && entry.second.total < static_cast<int64_t>(needed))
+                    {
+                        node += static_cast<int64_t>(needed) - entry.second.total;
+                        entry.second.total = static_cast<int64_t>(needed);
+                    }
+                    if (node < static_cast<int64_t>(needed))
+                    {
+                        break;
+                    }
+                    entry.second.chain.pop_front();
+                    if (!m_kvChargePerUnit)
+                    {
+                        node -= static_cast<int64_t>(needed);
+                    }
+                    if (big && KvBigFree() < static_cast<int64_t>(head.length))
+                    {
+                        KvReq moved = head;
+                        moved.nodeCharged = true;
+                        m_kvBigQ.push_back(moved);
+                    }
+                    else
+                    {
+                        if (big)
+                        {
+                            KvBigFree() -= static_cast<int64_t>(head.length);
+                        }
+                        KvStartRead(head);
+                    }
+                    progress = true;
+                }
+            }
+        }
     }
     for (auto it = m_kvChains.begin(); it != m_kvChains.end();)
     {
@@ -1163,6 +1272,59 @@ UbController::KvDequeue()
         it = it->second.chain.empty() && it->second.free == it->second.total ? m_kvChains.erase(it)
                                                                             : std::next(it);
     }
+    KvPumpStarved();
+}
+
+void
+UbController::KvPumpStarved()
+{
+    // Credit came back (or the 1825 resized it): the pushes waiting for a unit's credit go again.
+    if (m_kvStarved.empty())
+    {
+        return;
+    }
+    const std::set<uint64_t> starved = m_kvStarved;
+    m_kvStarved.clear();
+    for (const uint64_t taskKey : starved)
+    {
+        PumpKvPush(taskKey); // back into m_kvStarved if its unit's credit is still short
+    }
+}
+
+uint64_t
+UbController::KvStartCredit(const KvReq& req) const
+{
+    if (!m_kvChargePerUnit)
+    {
+        return req.length;
+    }
+    const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+    return std::min(unit, req.length);
+}
+
+bool
+UbController::KvChargeUnit(const KvPushTask& push, uint64_t bytes)
+{
+    // One unit leaves: it takes its credit from the requester's chain (and the node's pool with
+    // per-QP chains, and the global credit for a big IO) until the 1825 acknowledges it.
+    const int64_t need = static_cast<int64_t>(bytes);
+    int64_t& chain = KvChainFree(KvChainKey(push.dstNode, push.qpn));
+    int64_t* pool = m_kvChainGranularity == KV_CHAIN_QP ? &KvNodeFree(push.dstNode) : nullptr;
+    int64_t* big = push.wqeLength >= m_kvBigIoThresholdBytes ? &KvBigFree() : nullptr;
+    if (chain < need || (pool != nullptr && *pool < need) || (big != nullptr && *big < need))
+    {
+        return false;
+    }
+    chain -= need;
+    if (pool != nullptr)
+    {
+        *pool -= need;
+    }
+    if (big != nullptr)
+    {
+        *big -= need;
+    }
+    return true;
 }
 
 void
@@ -1171,6 +1333,10 @@ UbController::KvReturnCredit(const KvAckRecord& record, uint64_t bytes)
     // The requester's NIC took the data: its credit is free again, from the requester's chain
     // and, for a big IO, from the global credit.
     KvChainFree(KvChainKey(record.client, record.qpn)) += static_cast<int64_t>(bytes);
+    if (m_kvChainGranularity == KV_CHAIN_QP)
+    {
+        KvNodeFree(record.client) += static_cast<int64_t>(bytes);
+    }
     if (record.big)
     {
         KvBigFree() += static_cast<int64_t>(bytes);
@@ -1425,6 +1591,16 @@ UbController::PumpKvPush(uint64_t taskKey)
     while (!push.ready.empty())
     {
         auto& [from, left] = push.ready.front();
+        // Per-unit charging: the unit takes its credit once, when it first reaches the head.
+        if (m_kvChargePerUnit && !push.unitCharged)
+        {
+            if (!KvChargeUnit(push, left))
+            {
+                m_kvStarved.insert(taskKey); // pumped again when credit comes back
+                return;
+            }
+            push.unitCharged = true;
+        }
         while (left > 0)
         {
             const uint32_t frameBytes = static_cast<uint32_t>(std::min<uint64_t>(left, 4096));
@@ -1462,6 +1638,7 @@ UbController::PumpKvPush(uint64_t taskKey)
             left -= frameBytes;
         }
         push.ready.pop_front();
+        push.unitCharged = false;
         ++push.unitsPushed;
     }
     if (push.readsLeft == 0 && push.unitsPushed >= push.unitsTotal)
