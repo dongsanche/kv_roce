@@ -6,6 +6,7 @@
 #include <vector>
 #include <deque>
 #include <map>
+#include <set>
 #include <queue>
 #include <tuple>
 #include <limits>
@@ -60,9 +61,28 @@ public:
         std::queue<std::tuple<uint32_t, uint64_t, uint32_t>> rereads;
         uint32_t qpn{0};
         uint64_t wqeLength{0};
-        uint32_t readsLeft{0}; // 4KB SSD reads of this IO still outstanding
+        uint32_t readsLeft{0}; // SSD read units of this IO still outstanding
         uint32_t ioIndex{0};  // this IO's index in the request's batch
         uint32_t ioCount{1};  // IOs in the request's batch
+        // SSD units of this IO that are back but not pushed yet, in read-completion order:
+        // {bytes from the read start, length}. Each unit leaves on its own, as soon as it is
+        // back (the IO's units are not merged).
+        std::deque<std::pair<uint64_t, uint64_t>> ready;
+        uint32_t unitsTotal{0};  // SSD units of the current read of this IO
+        uint32_t unitsPushed{0}; // units pushed to the fabric
+    };
+    // Credit an IO holds after it was read: it is given back unit by unit as the 1825
+    // acknowledges the IO's data (the requester's NIC took it). A re-read of a task is charged
+    // as its own IO, so each charge has its own record.
+    struct KvAckRecord
+    {
+        uint32_t client{0};   // requester node (its chain holds the credit)
+        uint32_t qpn{0};
+        uint32_t offset{0};   // IO start within the request
+        uint64_t length{0};
+        bool big{false};      // also holds the global big-IO credit
+        std::set<uint32_t> released; // frame starts (bytes from the IO start) already acknowledged
+        uint64_t releasedBytes{0};   // credit given back so far
     };
     struct KvReq
     {
@@ -84,8 +104,8 @@ public:
         KV_CHAIN_QP = 1,   // one chain per (requester, QPN)
     };
     // Request queue: one credit and one chain (first in, first out) per chain (node or QP). An
-    // IO takes its whole length from the credit when it starts and gives it back per 4KB as its
-    // unit reads finish; the 1825 may resize the credit.
+    // IO takes its whole length from the credit when it starts and holds it until the 1825 has
+    // acknowledged its data to the requester (per 4KB unit); the 1825 may resize the credit.
     struct KvChain
     {
         int64_t total{-1};       // credit size (bytes); -1 = the configured default is not applied yet
@@ -100,20 +120,24 @@ public:
     int64_t& KvChainFree(uint64_t key);
     void KvEnqueue(const KvReq& req);
     void KvStartRead(const KvReq& req);
-    void KvReturnCredit(const KvPushTask& push, uint64_t bytes);
+    void KvReturnCredit(const KvAckRecord& record, uint64_t bytes);
     void KvDequeue();
     void OnKvCredit(uint32_t requester, uint32_t qpn, uint64_t total);
     void KvQueueCheck();
     void KvScheduleCheck();
     void SubmitKvRead(uint64_t taskKey);
-    void OnKvReadUnit(uint64_t taskKey);
-    void StartKvPush(uint64_t taskKey);
+    void OnKvReadUnit(uint64_t taskKey, uint32_t unitIndex);
+    void OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes);
+    void KvIoDone(uint64_t taskKey);
     void ApplyEgressIoBurst();
     void PumpKvPush(uint64_t taskKey);
     Ptr<UbPort> FirstKvUbPort() const;
     static uint64_t KvTaskKey(uint32_t taskId, uint32_t ioIndex);
     std::map<uint64_t, KvPushTask> m_kvPushTasks; // (taskId, IO index in its batch)
     std::map<uint32_t, uint32_t> m_kvBatchLeft;    // taskId -> IOs of the batch not yet pushed
+    std::map<uint64_t, KvAckRecord> m_kvAckRecords; // IOs whose data is pushed but not acknowledged
+    std::multimap<uint32_t, uint64_t> m_kvAckByTask; // taskId -> records of the request
+    uint64_t m_kvAckNextId{0};                      // serial of the next KvAckRecord
     std::map<uint64_t, KvChain> m_kvChains; // requester node, or (requester, QPN) with scheme 1
     std::deque<KvReq> m_kvBigQ;           // big IOs holding their node credit, waiting for the global credit
     int64_t m_kvBigTotal{-1};             // global big-IO credit size; -1 = the configured default is not applied yet

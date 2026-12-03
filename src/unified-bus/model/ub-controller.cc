@@ -47,7 +47,8 @@ TypeId UbController::GetTypeId()
                            "1815e request queue: size of the credit each chain starts with (bytes): "
                            "one per requester node, or per QP with scheme 1. A request is read from "
                            "the SSD only once its chain's credit covers it, and the credit comes "
-                           "back per 4KB as its data leaves the 1815e. Scheme 1 grows a shrunk "
+                           "back per 4KB unit once the 1825 acknowledges that unit's data to "
+                           "the requester. Scheme 1 grows a shrunk "
                            "credit back up to this size.",
                            UintegerValue(2 * 1024 * 1024),
                            MakeUintegerAccessor(&UbController::m_kvChainCreditBytes),
@@ -946,6 +947,11 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
             OnKvCredit(kv.GetTaskId(), kv.GetQpn(), kv.GetLength());
         }
         break;
+    case KvOpcode::KV_ACK:
+        // The 1825 forwarded a push frame as an RDMA write and the requester's NIC acknowledged
+        // it: the credit of those bytes is free again.
+        OnKvAck(kv.GetTaskId(), kv.GetOffset(), kv.GetLength());
+        break;
     default:
         break;
     }
@@ -1052,6 +1058,16 @@ UbController::KvStartRead(const KvReq& req)
     push.ioIndex = req.ioIndex;
     push.ioCount = req.ioCount;
     m_kvPushTasks[KvTaskKey(req.taskId, req.ioIndex)] = push;
+    // The IO holds its credit until the 1825 acknowledges its data frame by frame.
+    KvAckRecord record;
+    record.client = req.client;
+    record.qpn = req.qpn;
+    record.offset = req.offset;
+    record.length = req.length;
+    record.big = req.length >= m_kvBigIoThresholdBytes;
+    const uint64_t ackId = ++m_kvAckNextId;
+    m_kvAckRecords.emplace(ackId, std::move(record));
+    m_kvAckByTask.emplace(req.taskId, ackId);
     ApplyEgressIoBurst();
     SubmitKvRead(KvTaskKey(req.taskId, req.ioIndex));
 }
@@ -1150,17 +1166,65 @@ UbController::KvDequeue()
 }
 
 void
-UbController::KvReturnCredit(const KvPushTask& push, uint64_t bytes)
+UbController::KvReturnCredit(const KvAckRecord& record, uint64_t bytes)
 {
-    // The data has left the 1815e: its credit is free again, from the node and, for a big IO,
-    // from the global credit.
-    KvChainFree(KvChainKey(push.dstNode, push.qpn)) += static_cast<int64_t>(bytes);
-    if (push.wqeLength >= m_kvBigIoThresholdBytes)
+    // The requester's NIC took the data: its credit is free again, from the requester's chain
+    // and, for a big IO, from the global credit.
+    KvChainFree(KvChainKey(record.client, record.qpn)) += static_cast<int64_t>(bytes);
+    if (record.big)
     {
         KvBigFree() += static_cast<int64_t>(bytes);
     }
 }
 
+void
+UbController::OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes)
+{
+    // The ack names one pushed frame by its start within the request; the record of the IO
+    // that holds that byte frees the frame's credit once.
+    bool freed = false;
+    const auto range = m_kvAckByTask.equal_range(taskId);
+    for (auto it = range.first; it != range.second;)
+    {
+        const auto record = m_kvAckRecords.find(it->second);
+        if (record == m_kvAckRecords.end())
+        {
+            it = m_kvAckByTask.erase(it);
+            continue;
+        }
+        if (offset < record->second.offset ||
+            offset - record->second.offset >= record->second.length)
+        {
+            ++it;
+            continue;
+        }
+        const uint64_t from = offset - record->second.offset;
+        if (record->second.released.insert(static_cast<uint32_t>(from)).second)
+        {
+            const uint64_t frameBytes = std::min<uint64_t>(bytes, record->second.length - from);
+            KvReturnCredit(record->second, frameBytes);
+            record->second.releasedBytes += frameBytes;
+            freed = true;
+        }
+        if (record->second.releasedBytes >= record->second.length)
+        {
+            m_kvAckRecords.erase(record);
+            it = m_kvAckByTask.erase(it);
+            continue;
+        }
+        ++it;
+    }
+    if (freed)
+    {
+        KvDequeue();
+    }}
+
+void
+UbController::KvQueueCheck()
+{
+    KvDequeue();
+    KvScheduleCheck();
+}
 
 void
 UbController::OnKvCredit(uint32_t requester, uint32_t qpn, uint64_t total)
@@ -1191,13 +1255,6 @@ UbController::OnKvCredit(uint32_t requester, uint32_t qpn, uint64_t total)
 }
 
 void
-UbController::KvQueueCheck()
-{
-    KvDequeue();
-    KvScheduleCheck();
-}
-
-void
 UbController::KvScheduleCheck()
 {
     if (m_kvQueueEvent.IsPending())
@@ -1220,52 +1277,120 @@ UbController::SubmitKvRead(uint64_t taskKey)
     {
         return;
     }
+    it->second.ready.clear();
+    it->second.unitsPushed = 0;
     Ptr<UbSsd> ssd = GetUbSsd();
     if (ssd == nullptr)
     {
-        Simulator::Schedule(MicroSeconds(50), &UbController::StartKvPush, this, taskKey);
+        it->second.readsLeft = 1;
+        it->second.unitsTotal = 1;
+        Simulator::Schedule(MicroSeconds(50), &UbController::OnKvReadUnit, this, taskKey, 0u);
         return;
     }
-    // The IO is read from the SSD in units, all issued at once; the units are merged and the
-    // IO enters its VL queue when the last one is back.
+    // The IO is read from the SSD in units, all issued at once; each unit is pushed on its own
+    // as soon as it is back (the IO's units are not merged).
     const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
     uint64_t left = it->second.remaining;
     it->second.readsLeft = static_cast<uint32_t>((left + unit - 1) / unit);
+    it->second.unitsTotal = it->second.readsLeft;
+    uint32_t unitIndex = 0;
     while (left > 0)
     {
         const uint64_t bytes = std::min(left, unit);
         left -= bytes;
         ssd->SubmitRead(static_cast<uint32_t>((taskKey >> 8) * 64 + (taskKey & 0xFF)), bytes,
-                       MakeCallback(&UbController::OnKvReadUnit, this, taskKey), true);
+                        MakeCallback(&UbController::OnKvReadUnit, this, taskKey, unitIndex), true);
+        ++unitIndex;
     }
 }
 
 void
-UbController::OnKvReadUnit(uint64_t taskKey)
+UbController::OnKvReadUnit(uint64_t taskKey, uint32_t unitIndex)
 {
     const auto it = m_kvPushTasks.find(taskKey);
     if (it == m_kvPushTasks.end())
     {
         return;
     }
-    // Each 4KB sub-IO gives its credit back as soon as the SSD has read it; the merged IO
-    // waits in the VL queue without holding credit.
-    KvReturnCredit(it->second, std::min(it->second.wqeLength - (it->second.readsLeft - 1) * m_kvSsdReadUnitBytes, m_kvSsdReadUnitBytes));
-    if (--it->second.readsLeft > 0)
-    {
-        KvDequeue();
-        return;
-    }
-    StartKvPush(taskKey);
+    // The unit is back from the SSD: it leaves on its own, in the order the units complete. The
+    // IO's credit stays taken until the 1825 acknowledges the unit's data (OnKvAck).
+    KvPushTask& push = it->second;
+    const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+    const uint64_t from = std::min(static_cast<uint64_t>(unitIndex) * unit, push.remaining);
+    push.ready.emplace_back(from, std::min(unit, push.remaining - from));
+    --push.readsLeft;
+    PumpKvPush(taskKey);
 }
 
 void
-UbController::StartKvPush(uint64_t taskKey)
+UbController::KvIoDone(uint64_t taskKey)
 {
-    // The 1825 doorbelled this request only after reserving room for the WHOLE WQE in its
-    // per-VL receive buffer, so the 1815e simply pushes the entire response at line rate --
-    // there is no mid-WQE pacing and no per-flow push state on the ASU.
-    PumpKvPush(taskKey);
+    // The last unit of the IO is out. A batch's completion goes to the requester once its last
+    // IO is out; the IO's credit stays with its KvAckRecord until the 1825 acknowledges the data.
+    const auto it = m_kvPushTasks.find(taskKey);
+    if (it == m_kvPushTasks.end())
+    {
+        return;
+    }
+    KvPushTask& push = it->second;
+    if (push.ioCount > 1 && --m_kvBatchLeft[push.taskId] > 0)
+    {
+        m_kvPushTasks.erase(it);
+        KvDequeue();
+        return;
+    }
+    m_kvBatchLeft.erase(push.taskId);
+    UbKvHeader done;
+    done.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_CQE));
+    done.SetVl(push.vl);
+    done.SetLength(static_cast<uint32_t>(push.wqeLength * push.ioCount));
+    done.SetTaskId(push.taskId);
+    done.SetQpn(push.qpn);
+    Ptr<Packet> packet = Create<Packet>(0);
+    packet->AddHeader(done);
+    UbCna16NetworkHeader cnaHeader;
+    cnaHeader.SetScna(static_cast<uint16_t>(utils::NodeIdToCna16(GetObject<Node>()->GetId())));
+    cnaHeader.SetDcna(static_cast<uint16_t>(utils::NodeIdToCna16(push.dstNode)));
+    cnaHeader.SetServiceLevel(push.vl);
+    cnaHeader.SetNlp(UB_CNA_NLP_KVPUSH);
+    packet->AddHeader(cnaHeader);
+    UbDataLink::AddPacketHeader(packet,
+                                false,
+                                false,
+                                push.vl,
+                                push.vl,
+                                RoutingType::PER_FLOW_SHORTEST_PATHS,
+                                UbDatalinkHeaderConfig::PACKET_CNA16);
+    // The completion leaves on the port the data left on, behind the data.
+    Ptr<Node> node = GetObject<Node>();
+    Ptr<UbPort> port =
+        (push.ubPort < (node != nullptr ? node->GetNDevices() : 0))
+            ? DynamicCast<UbPort>(node->GetDevice(push.ubPort))
+            : nullptr;
+    if (port == nullptr)
+    {
+        port = FirstKvUbPort();
+    }
+    Ptr<UbCtpTransportService> service = GetCtpTransportService();
+    if (port != nullptr && service != nullptr)
+    {
+        service->SendRawFrame(packet, port->GetIfIndex(), push.vl);
+    }
+    if (KvAsuQueueEnabled())
+    {
+        KvDequeue();
+    }
+    // A re-read queued for the task while it was pushing runs next.
+    if (!push.rereads.empty())
+    {
+        push.offset = std::get<0>(push.rereads.front());
+        push.remaining = std::get<1>(push.rereads.front());
+        push.ubPort = std::get<2>(push.rereads.front());
+        push.rereads.pop();
+        SubmitKvRead(taskKey);
+        return;
+    }
+    m_kvPushTasks.erase(it);
 }
 
 void
@@ -1295,90 +1420,53 @@ UbController::PumpKvPush(uint64_t taskKey)
     {
         return;
     }
-    uint64_t left = push.remaining;
-    while (left > 0 && push.remaining > 0)
+    // Units leave one frame at a time from the head of the ready queue; a unit's frames stay
+    // back to back so the head unit is whole on the wire before the next one starts.
+    while (!push.ready.empty())
     {
-        const uint32_t frameBytes =
-            static_cast<uint32_t>(std::min<uint64_t>({left, push.remaining, 4096}));
-        UbKvHeader kv;
-        kv.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_DATA));
-        kv.SetVl(push.vl);
-        kv.SetLength(frameBytes);
-        kv.SetTaskId(push.taskId);
-        kv.SetOffset(push.offset);
-        kv.SetSeq(push.offset / 4096);
-        kv.SetQpn(push.qpn);
-        Ptr<Packet> packet = Create<Packet>(frameBytes);
-        packet->AddHeader(kv);
-        UbCna16NetworkHeader cnaHeader;
-        cnaHeader.SetScna(static_cast<uint16_t>(utils::NodeIdToCna16(node->GetId())));
-        cnaHeader.SetDcna(static_cast<uint16_t>(utils::NodeIdToCna16(push.dstNode)));
-        cnaHeader.SetServiceLevel(push.vl);
-        cnaHeader.SetNlp(UB_CNA_NLP_KVPUSH);
-        packet->AddHeader(cnaHeader);
-        UbDataLink::AddPacketHeader(packet,
-                                    false,
-                                    false,
-                                    push.vl,
-                                    push.vl,
-                                    RoutingType::PER_FLOW_SHORTEST_PATHS,
-                                    UbDatalinkHeaderConfig::PACKET_CNA16);
-        if (!service->SendRawFrame(packet, port->GetIfIndex(), push.vl))
+        auto& [from, left] = push.ready.front();
+        while (left > 0)
         {
-            // no link credit right now: the retry continues with what is left of the WQE
-            Simulator::Schedule(MicroSeconds(1), &UbController::PumpKvPush, this, taskKey);
-            return;
+            const uint32_t frameBytes = static_cast<uint32_t>(std::min<uint64_t>(left, 4096));
+            const uint32_t offset = static_cast<uint32_t>(push.offset + from);
+            UbKvHeader kv;
+            kv.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_DATA));
+            kv.SetVl(push.vl);
+            kv.SetLength(frameBytes);
+            kv.SetTaskId(push.taskId);
+            kv.SetOffset(offset);
+            kv.SetSeq(offset / 4096);
+            kv.SetQpn(push.qpn);
+            Ptr<Packet> packet = Create<Packet>(frameBytes);
+            packet->AddHeader(kv);
+            UbCna16NetworkHeader cnaHeader;
+            cnaHeader.SetScna(static_cast<uint16_t>(utils::NodeIdToCna16(node->GetId())));
+            cnaHeader.SetDcna(static_cast<uint16_t>(utils::NodeIdToCna16(push.dstNode)));
+            cnaHeader.SetServiceLevel(push.vl);
+            cnaHeader.SetNlp(UB_CNA_NLP_KVPUSH);
+            packet->AddHeader(cnaHeader);
+            UbDataLink::AddPacketHeader(packet,
+                                        false,
+                                        false,
+                                        push.vl,
+                                        push.vl,
+                                        RoutingType::PER_FLOW_SHORTEST_PATHS,
+                                        UbDatalinkHeaderConfig::PACKET_CNA16);
+            if (!service->SendRawFrame(packet, port->GetIfIndex(), push.vl))
+            {
+                // no link credit right now: the retry continues with the rest of this unit
+                Simulator::Schedule(MicroSeconds(1), &UbController::PumpKvPush, this, taskKey);
+                return;
+            }
+            from += frameBytes;
+            left -= frameBytes;
         }
-        push.offset += frameBytes;
-        push.remaining -= frameBytes;
-        left -= frameBytes;
+        push.ready.pop_front();
+        ++push.unitsPushed;
     }
-    // The 1815e has sent the whole request: its completion goes to the requester once the
-    // batch's last IO is out.
-    if (push.ioCount > 1 && --m_kvBatchLeft[push.taskId] > 0)
+    if (push.readsLeft == 0 && push.unitsPushed >= push.unitsTotal)
     {
-        m_kvPushTasks.erase(it);
-        KvDequeue();
-        return;
-    }
-    m_kvBatchLeft.erase(push.taskId);
-    UbKvHeader done;
-    done.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_CQE));
-    done.SetVl(push.vl);
-    done.SetLength(static_cast<uint32_t>(push.wqeLength * push.ioCount));
-    done.SetTaskId(push.taskId);
-    done.SetQpn(push.qpn);
-    Ptr<Packet> packet = Create<Packet>(0);
-    packet->AddHeader(done);
-    UbCna16NetworkHeader cnaHeader;
-    cnaHeader.SetScna(static_cast<uint16_t>(utils::NodeIdToCna16(node->GetId())));
-    cnaHeader.SetDcna(static_cast<uint16_t>(utils::NodeIdToCna16(push.dstNode)));
-    cnaHeader.SetServiceLevel(push.vl);
-    cnaHeader.SetNlp(UB_CNA_NLP_KVPUSH);
-    packet->AddHeader(cnaHeader);
-    UbDataLink::AddPacketHeader(packet,
-                                false,
-                                false,
-                                push.vl,
-                                push.vl,
-                                RoutingType::PER_FLOW_SHORTEST_PATHS,
-                                UbDatalinkHeaderConfig::PACKET_CNA16);
-    service->SendRawFrame(packet, port->GetIfIndex(), push.vl);
-    if (KvAsuQueueEnabled())
-    {
-        KvDequeue();
-    }
-    if (push.rereads.empty())
-    {
-        m_kvPushTasks.erase(it);
-    }
-    else
-    {
-        push.offset = std::get<0>(push.rereads.front());
-        push.remaining = std::get<1>(push.rereads.front());
-        push.ubPort = std::get<2>(push.rereads.front());
-        push.rereads.pop();
-        SubmitKvRead(taskKey);
+        KvIoDone(taskKey);
     }
 }
 

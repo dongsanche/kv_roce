@@ -1,5 +1,15 @@
 # KV Cache 卸载：两套拥塞控制方案 + IO 大小扫描
 
+> **适用范围**：本文写的是 `urma` 读路径（CTP 事务，`--kv-proto urma`）上的两套拥塞控制方案，
+> 以及当时的 IO 大小扫描结果，属于历史记录。当前的 KV-push 路径默认不开拥塞控制
+> （PFC + 1825 doorbell + 1815e 请求队列），见 `kv-cache-offload-ub-roce.md` 第 3、6、7 节。
+>
+> 注意两处同名不同义：
+>
+> - 本文的「方案 1」指 1825 做 RP（按流 AIMD，把 rate 带回 ASU）；KV-push 里用 `--kv-cc`
+>   打开的「方案 1」是指 1825 按 QP 调整 1815e 的信用大小，两者只是都由 1825 做出反应。
+> - 本文的性能数字来自单 NPU 8:1 汇聚、CTP 数据面的模型，不能直接和 KV-push 的结果比较。
+
 本文给出该场景的拓扑、方案1（1825 RP）/ 方案2（transparent CTP CC）的流程图，以及
 这两套方案在不同 IO 大小下的实测性能。背景与排障细节见
 `kv-cache-offload-ub-roce.md` 与 `kv-cache-offload-ub-roce-findings.md`。

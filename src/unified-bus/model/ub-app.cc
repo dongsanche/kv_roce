@@ -23,6 +23,12 @@
 namespace ns3
 {
 
+namespace
+{
+// Per requester: every timed-out WQE is counted, only this many are printed.
+constexpr uint32_t KvTimeoutErrorPrintLimit = 10;
+} // namespace
+
 NS_LOG_COMPONENT_DEFINE("UbApp");
 
 NS_OBJECT_ENSURE_REGISTERED(UbApp);
@@ -103,7 +109,9 @@ UbApp::GetTypeId(void)
             .AddAttribute("KvRequestTimeout",
                            "KV-push: fallback for a task of which nothing has been received "
                            "yet. Longer than KvRetransmitTimeout because the first bytes only "
-                           "wait in the 1825 request queue, the SSD and the fabric queues.",
+                           "wait in the 1825 request queue, the SSD and the fabric queues. With "
+                           "KvReReadEnabled false nothing is re-sent: a WQE that got no data "
+                           "within this time is reported as an error.",
                            TimeValue(MilliSeconds(5)),
                            MakeTimeAccessor(&UbApp::m_kvRequestTimeout),
                            MakeTimeChecker())
@@ -143,10 +151,11 @@ UbApp::GetTypeId(void)
                            MakeTimeChecker())
             .AddAttribute("KvReReadEnabled",
                            "KV-push: whether the requester re-reads a WQE whose data stops "
-                           "arriving. Off on a lossless fabric (PFC plus credit backpressure), "
-                           "where a stalled WQE is held rather than lost and a timer-driven "
-                           "re-read would only duplicate it.",
-                           BooleanValue(true),
+                           "arriving. Off by default: on a lossless fabric (PFC plus credit "
+                           "backpressure) a stalled WQE is held rather than lost and a "
+                           "timer-driven re-read would only duplicate it, so a WQE without any "
+                           "data within KvRequestTimeout is reported as an error instead.",
+                           BooleanValue(false),
                            MakeBooleanAccessor(&UbApp::m_kvReReadEnabled),
                            MakeBooleanChecker())
             .AddAttribute("KvMaxRetransmits",
@@ -229,6 +238,14 @@ UbApp::DoDispose(void)
     }
     m_kvRxTasks.clear();
     m_kvSendEvent.Cancel();
+    if (m_kvRequestTimeouts > 0)
+    {
+        utils::UbUtils::Get()->PrintTimestamp("[kv] node " + std::to_string(GetNode()->GetId()) +
+                                             ": " + std::to_string(m_kvRequestTimeouts) +
+                                             " WQEs got no data within " +
+                                             std::to_string(m_kvRequestTimeout.GetMicroSeconds()) +
+                                             "us of their request; not re-read");
+    }
     Application::DoDispose();
 }
 
@@ -896,6 +913,26 @@ UbApp::KvQpn(const UbTrafficGen::RuntimeTask& task)
 }
 
 void
+UbApp::SendKvAck(const UbKvHeader& data, uint32_t asuNode, uint16_t dstPort)
+{
+    // Addressed like the request of the QP (same destination port, QPN, VL), so it reaches
+    // the 1825 that doorbelled the WQE; the 1825 turns it into the 1815e's ack.
+    UbKvHeader kv;
+    kv.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_ACK));
+    kv.SetVl(data.GetVl());
+    kv.SetLength(data.GetLength());
+    kv.SetTaskId(data.GetTaskId());
+    kv.SetOffset(data.GetOffset());
+    kv.SetSeq(data.GetSeq());
+    kv.SetQpn(data.GetQpn());
+    kv.SetDstPort(dstPort);
+    if (!EnqueueKvFrame(FirstUbPort(), asuNode, data.GetVl(), kv, 0))
+    {
+        NS_LOG_WARN("KV ACK enqueue failed for task " << data.GetTaskId());
+    }
+}
+
+void
 UbApp::SendKvCnp(uint32_t taskId)
 {
     const auto it = m_kvRxTasks.find(taskId);
@@ -1033,16 +1070,22 @@ UbApp::SendKvReadRange(uint32_t taskId, uint32_t endSeq)
 void
 UbApp::ArmKvIdleTimer(uint32_t taskId)
 {
-    if (!m_kvReReadEnabled)
-    {
-        return;
-    }
     const auto it = m_kvRxTasks.find(taskId);
     if (it == m_kvRxTasks.end())
     {
         return;
     }
     KvRxTask& rx = it->second;
+    if (!m_kvReReadEnabled)
+    {
+        // No re-read: one timer per WQE reports it if its first data has not arrived in time.
+        if (!rx.idleTimer.IsPending())
+        {
+            rx.idleTimer = Simulator::Schedule(m_kvRequestTimeout, &UbApp::OnKvRequestTimeout, this,
+                                               taskId);
+        }
+        return;
+    }
     if (rx.idleTimer.IsPending())
     {
         rx.idleTimer.Cancel();
@@ -1080,6 +1123,25 @@ void
 UbApp::OnKvHoleTimeout(uint32_t taskId)
 {
     KvReread(taskId);
+}
+
+void
+UbApp::OnKvRequestTimeout(uint32_t taskId)
+{
+    const auto it = m_kvRxTasks.find(taskId);
+    if (it == m_kvRxTasks.end() || m_kvCompleted.count(taskId) != 0 || it->second.baseSeq != 0 ||
+        !it->second.outOfOrder.empty())
+    {
+        return; // complete, or its data has started to arrive
+    }
+    ++m_kvRequestTimeouts;
+    if (m_kvRequestTimeouts <= KvTimeoutErrorPrintLimit)
+    {
+        utils::UbUtils::Get()->PrintTimestamp(
+            "[kv] task " + std::to_string(taskId) + ": no data within " +
+            std::to_string(m_kvRequestTimeout.GetMicroSeconds()) +
+            "us of its request; not re-read (KvReReadEnabled is false)");
+    }
 }
 
 void
@@ -1178,6 +1240,12 @@ UbApp::HandleKvFrame(Ptr<Packet> frame,
     }
     case KvOpcode::KV_DATA:
     {
+        // Hardware ack of the RDMA write: the requester's NIC acknowledges every data frame,
+        // whatever the application then does with it (duplicate, late, complete).
+        {
+            const auto rxIt = m_kvRxTasks.find(taskId);
+            SendKvAck(kv, sourceNodeId, rxIt != m_kvRxTasks.end() ? rxIt->second.dstPort : kv.GetDstPort());
+        }
         const auto it = m_kvRxTasks.find(taskId);
         if (it == m_kvRxTasks.end() || m_kvCompleted.count(taskId) != 0)
         {

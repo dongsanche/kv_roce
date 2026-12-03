@@ -205,6 +205,7 @@ private:
     static bool KvCcEnabled();
     uint32_t KvQpn(const UbTrafficGen::RuntimeTask& task);
     void SendKvCnp(uint32_t taskId);
+    void SendKvAck(const UbKvHeader& data, uint32_t asuNode, uint16_t dstPort);
     void SendKvCqe(uint32_t taskId);
     void SendKvReadRequest(const UbTrafficGen::RuntimeTask& task);
     void QueueKvReadRequest(const UbTrafficGen::RuntimeTask& task);
@@ -214,6 +215,7 @@ private:
     void ArmKvHoleTimer(uint32_t taskId);
     void OnKvIdleTimeout(uint32_t taskId);
     void OnKvHoleTimeout(uint32_t taskId);
+    void OnKvRequestTimeout(uint32_t taskId);
     void KvReread(uint32_t taskId);
     void StartKvPush(uint32_t taskId);
     void PumpKvPush(uint32_t taskId);
@@ -243,12 +245,13 @@ private:
     uint32_t m_kvQpsPerPort{1};
     uint32_t m_kvBatchCount{1};
     Time m_kvCnpInterval{MicroSeconds(50)};
-    bool m_kvReReadEnabled{true};
+    bool m_kvReReadEnabled{false};
     Time m_kvRetransmitTimeout{MilliSeconds(1)};
     Time m_kvRequestTimeout{MilliSeconds(5)};
     Time m_kvHoleTimeout{MicroSeconds(100)};
     bool m_kvRereadWholeTail{true};
     uint32_t m_kvMaxRetransmits{100};
+    uint32_t m_kvRequestTimeouts{0}; // WQEs reported without any data (no re-read)
 
     Ptr<Node> m_node;              // 当前节点
 

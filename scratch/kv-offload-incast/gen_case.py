@@ -57,6 +57,7 @@ default ns3::UbApp::KvRereadWholeTail "{kv_reread_whole_tail}"
 default ns3::UbApp::KvMaxRetransmits "{kv_max_retrans}"
 default ns3::UbApp::KvCnpInterval "{kv_cnp_interval}"
 default ns3::UbApp::KvQpsPerPort "{kv_qps_per_port}"
+default ns3::UbDpu::PullRequestQueueCap "{kv_request_queue_cap}"
 default ns3::UbApp::KvBatchCount "{kv_batch_count}"
 default ns3::UbApp::KvReReadEnabled "{kv_reread_enabled}"
 default ns3::UbDpu::KvCnpWindow "{kv_cnp_window}"
@@ -494,13 +495,18 @@ def main(argv):
                    help="KV-push congestion scheme 1: the NPU echoes CNPs for FECN-marked data, "
                         "the 1825 turns them into a per-QP byte credit carried on the CQE, and "
                         "the 1815e starts a WQE only while the QP's outstanding WQEs fit in it")
+    p.add_argument("--kv-request-queue-cap", type=int, default=4096,
+                   help="1825 request queue capacity per VL: requests beyond it are dropped. "
+                        "Every NPU issues all of its requests at once, so it must hold the "
+                        "requests of every NPU behind the 1825")
     p.add_argument("--kv-pfc-bp", action="store_true",
                    help="PFC backpressure: a PFC pause at the 1825 stops its RoCE egress for that "
                         "VL and the doorbells of the QPs it carries; CBFC credit backpressures "
                         "1815e <-> union <-> 1825 (the union and the 1815e keep their credit)")
     p.add_argument("--kv-keep-reread", action="store_true",
-                   help="keep the requester's timer-driven re-reads under --kv-pfc-bp (they are "
-                        "off there by default: the fabric is lossless, a stalled WQE is only held)")
+                   help="keep the requester's timer-driven re-reads (off by default, like the "
+                        "model default: the fabric is lossless, a stalled WQE is only held, and "
+                        "a WQE without data is reported after KvRequestTimeout)")
     p.add_argument("--kv-asu-queue", action="store_true",
                    help="1815e request queue (base version): a request is read from the SSD only "
                         "against credit. A small IO (< --kv-big-io-threshold) needs its requester "
@@ -796,6 +802,7 @@ def main(argv):
                                                   kv_hole_timeout=args.kv_hole_timeout,
                                                   kv_reread_whole_tail="false" if args.kv_reread_holes else "true",
                                                   kv_max_retrans=args.kv_max_retrans,
+                                                  kv_request_queue_cap=args.kv_request_queue_cap,
                                                   kv_cc="true" if args.kv_cc else "false",
                                                   kv_pfc_bp="true" if args.kv_pfc_bp else "false",
                                                   kv_asu_queue="true" if (args.kv_asu_queue or args.kv_cc) else "false",
@@ -825,7 +832,7 @@ def main(argv):
                                                   kv_cnp_interval=args.kv_cnp_interval,
                                                   kv_qps_per_port=args.kv_qps_per_port,
                                                   kv_batch_count=args.kv_batch_count,
-                                                  kv_reread_enabled="true" if (not args.kv_pfc_bp or args.kv_keep_reread) else "false",
+                                                  kv_reread_enabled="true" if args.kv_keep_reread else "false",
                                                   ssd_read_latency=args.ssd_read_latency,
                                                   ssd_write_latency=args.ssd_write_latency,
                                                   ssd_bandwidth=args.ssd_bandwidth,

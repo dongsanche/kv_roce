@@ -475,6 +475,9 @@ enum class KvOpcode : uint8_t {
     KV_DONE = 3,     // ASU -> NPU: whole WQE pushed {taskId}
     KV_CNP = 4,      // NPU -> 1825: ECN echo {qpn}; the 1825 consumes it (scheme 1 credit decrease)
     KV_CQE = 5,      // NPU -> ASU via 1825: WQE complete {taskId, qpn, length, kvAddr = QP credit}
+    KV_ACK = 6,      // RDMA-write hardware ack of one KV_DATA frame {taskId, offset, qpn, length = bytes}.
+                     // NPU -> 1825: the requester NIC acknowledges the write. The 1825 then acks the
+                     // 1815e with the same frame, and the 1815e frees that frame's credit only then.
 };
 constexpr uint32_t UB_KV_CREDIT_GLOBAL = 0xFFFFFFFFu;
 constexpr uint32_t UB_KV_CREDIT_NODE = 0xFFFFFFFEu;

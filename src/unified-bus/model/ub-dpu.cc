@@ -964,6 +964,12 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
         {
             return !KvCcEnabled() || HandleKvCcFrame(packet, outPort);
         }
+        if (kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_ACK))
+        {
+            // The requester's NIC acknowledged a 4KB RDMA write this 1825 sent: ack the 1815e
+            // that serves the QP. A QP this gateway did not doorbell is left to route on.
+            return HandleKvAck(packet, outPort);
+        }
         // NPU -> ASU request: enters the 1825's PER-VL request queue; doorbelled when the
         // per-VL receive buffer can absorb the whole WQE (see TryKvDoorbell).
         if (kvHeader.GetOpcode() != static_cast<uint8_t>(KvOpcode::KV_READ_REQ))
@@ -1134,7 +1140,7 @@ UbDpu::RecomputeKvQpCredit()
                 {
                     // qpn = UB_KV_CREDIT_GLOBAL names the 1815e's global credit; the requester
                     // field carries this 1825 so the 1815e can sum its gateways.
-                    SendRcCqe(asu.asuPort, 1, entry.first, node->GetId(), UB_KV_CREDIT_GLOBAL, true, credit);
+                    SendKvCredit(asu.asuPort, 1, entry.first, node->GetId(), UB_KV_CREDIT_GLOBAL, true, credit);
                 }
             }
         }
@@ -1297,13 +1303,13 @@ UbDpu::KvAsuQueueEnabled()
 }
 
 void
-UbDpu::SendRcCqe(uint32_t ubPort,
-                 uint8_t vl,
-                 uint32_t asuNode,
-                 uint32_t requester,
-                 uint32_t qpn,
-                 bool withCredit,
-                 uint64_t credit)
+UbDpu::SendKvCredit(uint32_t ubPort,
+                    uint8_t vl,
+                    uint32_t asuNode,
+                    uint32_t requester,
+                    uint32_t qpn,
+                    bool withCredit,
+                    uint64_t credit)
 {
     Ptr<Node> node = GetObject<Node>();
     if (node == nullptr)
@@ -1342,6 +1348,107 @@ UbDpu::SendRcCqe(uint32_t ubPort,
     outDev->TriggerTransmit();
 }
 
+bool
+UbDpu::HandleKvAck(Ptr<Packet> packet, uint32_t outPort)
+{
+    (void)outPort;
+    UbDatalinkPacketHeader dlHeader;
+    UbCna16NetworkHeader cnaHeader;
+    UbKvHeader kvHeader;
+    packet->RemoveHeader(dlHeader);
+    packet->RemoveHeader(cnaHeader);
+    packet->RemoveHeader(kvHeader);
+    const uint32_t requester = utils::Cna16ToNodeId(cnaHeader.GetScna());
+    const uint32_t qpn = kvHeader.GetQpn();
+    const auto asu = m_kvQpAsu.find(KvQpKey(requester, qpn));
+    if (asu == m_kvQpAsu.end())
+    {
+        return false; // not one of this gateway's QPs: let the frame route to the ASU
+    }
+    // Scheme 1: a QP credit that changed since its last notification goes to the 1815e as its
+    // own frame, ahead of the ack.
+    if (KvCcEnabled())
+    {
+        KvQpCredit& qp = m_kvQpCredit[KvCreditKey(requester, qpn)];
+        if (qp.known && qp.creditChanged)
+        {
+            SendKvCredit(asu->second.second, kvHeader.GetVl(), asu->second.first, requester, qpn, true,
+                         qp.credit);
+            qp.creditChanged = false;
+        }
+    }
+    m_kvAckPending.push_back(KvAckPending{asu->second.second,
+                                          kvHeader.GetVl(),
+                                          asu->second.first,
+                                          kvHeader.GetTaskId(),
+                                          kvHeader.GetOffset(),
+                                          kvHeader.GetLength()});
+    FlushKvAcks();
+    return true;
+}
+
+bool
+UbDpu::SendKvAck(const KvAckPending& ack)
+{
+    Ptr<Node> node = GetObject<Node>();
+    if (node == nullptr)
+    {
+        m_kvAckPending.pop_front();
+        return true;
+    }
+    UbKvHeader kv;
+    kv.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_ACK));
+    kv.SetVl(ack.vl);
+    kv.SetLength(ack.bytes);
+    kv.SetTaskId(ack.taskId);
+    kv.SetOffset(ack.offset);
+    kv.SetSeq(ack.offset / 4096);
+    Ptr<Packet> packet = Create<Packet>(0);
+    packet->AddHeader(kv);
+    UbCna16NetworkHeader cnaHeader;
+    cnaHeader.SetScna(static_cast<uint16_t>(utils::NodeIdToCna16(node->GetId())));
+    cnaHeader.SetDcna(static_cast<uint16_t>(utils::NodeIdToCna16(ack.asu)));
+    cnaHeader.SetServiceLevel(ack.vl);
+    cnaHeader.SetNlp(UB_CNA_NLP_KVPUSH);
+    packet->AddHeader(cnaHeader);
+    UbDataLink::AddPacketHeader(packet,
+                                false,
+                                false,
+                                ack.vl,
+                                ack.vl,
+                                RoutingType::PER_FLOW_SHORTEST_PATHS,
+                                UbDatalinkHeaderConfig::PACKET_CNA16);
+    Ptr<UbPort> outDev = DynamicCast<UbPort>(node->GetDevice(ack.ubPort));
+    if (outDev == nullptr)
+    {
+        utils::UbUtils::RecordRuntimePacketDrop("1825 KV ack without a UB port");
+        m_kvAckPending.pop_front();
+        return true;
+    }
+    if (!outDev->EnqueueToEgress(std::make_tuple(ack.ubPort, ack.vl, packet)))
+    {
+        // No room right now: the 1815e must still get this ack or its credit never frees,
+        // so it waits here and the retry tick sends it.
+        if (!m_kvAckRetryEvent.IsPending())
+        {
+            m_kvAckRetryEvent =
+                Simulator::Schedule(m_rpUpdateInterval, &UbDpu::FlushKvAcks, this);
+        }
+        return false;
+    }
+    outDev->TriggerTransmit();
+    m_kvAckPending.pop_front();
+    return true;
+}
+
+void
+UbDpu::FlushKvAcks()
+{
+    while (!m_kvAckPending.empty() && SendKvAck(m_kvAckPending.front()))
+    {
+    }
+}
+
 void
 UbDpu::TryKvDoorbell(uint8_t vl)
 {
@@ -1353,23 +1460,9 @@ UbDpu::TryKvDoorbell(uint8_t vl)
     }
     const bool cc = KvCcEnabled();
     const bool bp = KvPfcBpEnabled();
-    if (cc && st.purgedCompleted != m_kvCompletedTasks.size())
-    {
-        // Requests of WQEs that completed while still queued here are obsolete.
-        st.purgedCompleted = m_kvCompletedTasks.size();
-        for (auto it = st.requests.begin(); it != st.requests.end();)
-        {
-            std::deque<PendingPacket>& fifo = it->second.fifo;
-            const auto before = fifo.size();
-            fifo.erase(std::remove_if(fifo.begin(), fifo.end(),
-                                      [this](const PendingPacket& queued) {
-                                          return m_kvCompletedTasks.count(queued.kvTaskId) != 0;
-                                      }),
-                       fifo.end());
-            st.queuedRequests -= static_cast<uint32_t>(before - fifo.size());
-            it = fifo.empty() ? st.requests.erase(it) : std::next(it);
-        }
-    }
+    // Requests of WQEs that completed while still queued here are not looked for here: the
+    // requester does not re-read on a lossless fabric (KvReReadEnabled is false), so there are
+    // none, and a scan of the queue per completion is quadratic in the number of WQEs.
     // Round robin over the QPs of this VL, one WQE per QP per turn: no QP's backlog holds the
     // doorbells of the others. A request that cannot be served stays at its QP's FIFO head.
     while (!st.requests.empty())
@@ -1412,10 +1505,11 @@ UbDpu::TryKvDoorbell(uint8_t vl)
                                 qp.credit = m_kvQpCreditCapBytes;
                             }
                             qp.known = true;
-                            qp.asu = front.kvAsu;
-                            qp.asuPort = front.inPortId;
                             qp.wqeLength = std::max(qp.wqeLength, length);
                         }
+                        // Every mode: the acks of this QP's data go back to this 1815e, on the
+                        // port its request came from.
+                        m_kvQpAsu[KvQpKey(front.kvNpu, front.kvQpn)] = {front.kvAsu, front.inPortId};
                         fifo.pop_front();
                         --st.queuedRequests;
                         st.lastServedQpn = front.kvQpn;
@@ -1482,8 +1576,8 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
     outDevice->TriggerTransmit();
     if (KvCcEnabled() && front.kvBytes > 0)
     {
-        // Scheme 1: every 4KB RDMA message the 1825 completes goes back to the 1815e as an
-        // rc_roce_cqe; the QP's recent forwarded bytes size its credit at the next CNP.
+        // Scheme 1: the QP's recent forwarded bytes size its credit at the next CNP; the new
+        // size travels to the 1815e on the ack of the QP's next acknowledged frame.
         KvQpCredit& qp = m_kvQpCredit[KvCreditKey(front.kvNpu, front.kvQpn)];
         KvCountForwarded(qp, front.kvBytes);
         qp.recent = KvRecentForwarded(qp);
@@ -1494,11 +1588,6 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
             KvAsuCredit& asu = m_kvAsuCredit[front.srcNode];
             KvWindowAdd(asu.window, asu.windowStart, front.kvBytes, m_kvCnpWindow);
             asu.asuPort = front.srcPort;
-        }
-        if (qp.known)
-        {
-            SendRcCqe(qp.asuPort, vl, qp.asu, front.kvNpu, front.kvQpn, qp.creditChanged, qp.credit);
-            qp.creditChanged = false;
         }
     }
     // Forwarded to the RoCE wire: release the reservation (a WQE forwards exactly its
@@ -1645,6 +1734,10 @@ UbDpu::RetryHeldFlows()
     for (auto& entry : m_kvVl)
     {
         TrySendKv(entry.first);
+    }
+    if (!m_kvAckPending.empty())
+    {
+        FlushKvAcks();
     }
     RecomputeKvQpCredit();
     if (m_kvLanePaceDynamic)

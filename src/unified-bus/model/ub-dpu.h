@@ -14,6 +14,8 @@
 #include <tuple>
 #include <queue>
 #include <array>
+#include <deque>
+#include <utility>
 #include <vector>
 
 namespace ns3 {
@@ -166,7 +168,6 @@ class UbDpu : public UbSwitch
         std::map<uint32_t, KvQpQueue> requests; // QPN -> its WQEs
         uint32_t queuedRequests{0};
         uint32_t lastServedQpn{0};
-        size_t purgedCompleted{0};
         std::map<uint32_t, std::queue<PendingPacket>> pending; // RoCE egress port -> {packet, ...}
         uint64_t reservedBytes{0};
     };
@@ -175,8 +176,6 @@ class UbDpu : public UbSwitch
     struct KvQpCredit
     {
         bool known{false};               // a WQE of this QP was doorbelled
-        uint32_t asu{0};                 // the 1815e serving this QP
-        uint32_t asuPort{0};             // UB port toward it
         uint64_t wqeLength{0};           // longest WQE seen: the floor of the credit
         std::array<uint64_t, 8> window{}; // bytes forwarded to the RoCE side per window slice
         Time windowStart{0};             // start of the oldest slice
@@ -209,18 +208,33 @@ class UbDpu : public UbSwitch
     static bool KvCcEnabled();
     static bool KvPfcBpEnabled();
     static bool KvAsuQueueEnabled();
-    // Request queue: tell an 1815e the new size of one of its credits (qpn = UB_KV_CREDIT_NODE
-    // for requester's node credit, UB_KV_CREDIT_GLOBAL for its global big-IO credit, a real QPN
-    // for that QP's credit).
-    // The 1825's completion of one 4KB RDMA (RC) message, returned to the 1815e; carries the
-    // QP's credit when it changed since the previous one.
-    void SendRcCqe(uint32_t ubPort,
-                   uint8_t vl,
-                   uint32_t asuNode,
-                   uint32_t requester,
-                   uint32_t qpn,
-                   bool withCredit,
-                   uint64_t credit);
+    // RDMA-write hardware ack: the requester's NIC acknowledged one KV_DATA frame (KV_ACK from
+    // the NPU). The 1825 acks the 1815e that pushed it with the same frame, and the 1815e frees
+    // that frame's credit only then.
+    bool HandleKvAck(Ptr<Packet> packet, uint32_t outPort);
+    struct KvAckPending
+    {
+        uint32_t ubPort{0}; // 1825 port toward the 1815e
+        uint8_t vl{0};
+        uint32_t asu{0};    // the 1815e
+        uint32_t taskId{0}; // of the acknowledged data frame
+        uint32_t offset{0};
+        uint32_t bytes{0};
+    };
+    bool SendKvAck(const KvAckPending& ack); // false: the UB egress had no room, the ack waits
+    std::deque<KvAckPending> m_kvAckPending; // acks whose UB egress had no room, sent by FlushKvAcks
+    EventId m_kvAckRetryEvent;
+    void FlushKvAcks();
+    std::map<uint64_t, std::pair<uint32_t, uint32_t>> m_kvQpAsu; // (requester, QPN) -> {1815e, its UB port}
+    // Scheme 1 with a dynamic global credit: tells an 1815e the new size of its global big-IO
+    // credit (KV_CREDIT, qpn = UB_KV_CREDIT_GLOBAL).
+    void SendKvCredit(uint32_t ubPort,
+                      uint8_t vl,
+                      uint32_t asuNode,
+                      uint32_t requester,
+                      uint32_t qpn,
+                      bool withCredit,
+                      uint64_t credit);
     void RecomputeKvQpCredit();
     static void KvWindowAdd(std::array<uint64_t, KV_WINDOW_SLICES>& window,
                            Time& windowStart,
