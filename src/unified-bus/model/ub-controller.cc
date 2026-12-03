@@ -83,6 +83,86 @@ TypeId UbController::GetTypeId()
                           BooleanValue(false),
                           MakeBooleanAccessor(&UbController::m_kvChargePerUnit),
                           MakeBooleanChecker())
+            .AddAttribute("KvNodeCredit",
+                          "1815e request queue: node credit. The 1825 only signals congestion (a "
+                          "CNP of the node's QPs); the 1815e keeps a DCQCN sending rate per requester "
+                          "node as the CTP does and sizes the node's credit itself: "
+                          "curcredit = tpgcwnd * KvNandCycle / round trip / 2 (tpgcwnd = rate * "
+                          "round trip), at most KvCcMaxCreditBytes; IOs below curcredit / "
+                          "(KvNodeBeta + 1) share KvCcCreditBaseBytes + curcredit per unit, larger "
+                          "IOs take the global big-IO credit only. KvNodeAlpha scales curcredit.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&UbController::m_kvNodeCredit),
+                          MakeBooleanChecker())
+            .AddAttribute("KvNodeAlpha",
+                          "1815e node credit: multiplier on the credit of KvNodeCredit.",
+                          DoubleValue(1.0),
+                          MakeDoubleAccessor(&UbController::m_kvNodeAlpha),
+                          MakeDoubleChecker<double>(0.0))
+            .AddAttribute("KvNodeBeta",
+                          "1815e node credit: largeioth, the size from which an IO is big, is "
+                          "curcredit / (KvNodeBeta + 1).",
+                          DoubleValue(1.0),
+                          MakeDoubleAccessor(&UbController::m_kvNodeBeta),
+                          MakeDoubleChecker<double>(0.0))
+            .AddAttribute("KvCcMaxCreditBytes",
+                          "1815e node credit: read_ccmax_credit, the most curcredit may be.",
+                          UintegerValue(4 * 1024 * 1024),
+                          MakeUintegerAccessor(&UbController::m_kvCcMaxCreditBytes),
+                          MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvCcCreditBaseBytes",
+                          "1815e node credit: readcc_credit_base, added to curcredit as the node's credit.",
+                          UintegerValue(16 * 1024),
+                          MakeUintegerAccessor(&UbController::m_kvCcCreditBaseBytes),
+                          MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvNandCycle",
+                          "1815e node credit: readnandcycle, one read cycle of the SSD's NAND.",
+                          TimeValue(MicroSeconds(73)),
+                          MakeTimeAccessor(&UbController::m_kvNandCycle),
+                          MakeTimeChecker())
+            .AddAttribute("KvNodeInitRtt",
+                          "1815e node credit: round trip assumed until the node's first acknowledged unit.",
+                          TimeValue(MicroSeconds(5)),
+                          MakeTimeAccessor(&UbController::m_kvNodeInitRtt),
+                          MakeTimeChecker())
+            .AddAttribute("KvNodeLineRate",
+                          "1815e node credit: most a node's sending rate may grow back to.",
+                          DataRateValue(DataRate("200Gbps")),
+                          MakeDataRateAccessor(&UbController::m_kvNodeLineRate),
+                          MakeDataRateChecker())
+            .AddAttribute("KvNodeInitialRate",
+                          "1815e node credit: a node's sending rate until its first congestion signal.",
+                          DataRateValue(DataRate("200Gbps")),
+                          MakeDataRateAccessor(&UbController::m_kvNodeInitialRate),
+                          MakeDataRateChecker())
+            .AddAttribute("KvNodeRateAi",
+                          "1815e node credit: rate increase per timer tick (the CTP's CcRateAi).",
+                          DataRateValue(DataRate("40Mbps")),
+                          MakeDataRateAccessor(&UbController::m_kvNodeRateAi),
+                          MakeDataRateChecker())
+            .AddAttribute("KvNodeRateHai",
+                          "1815e node credit: rate increase per tick once KvNodeByteThreshold bytes "
+                          "were pushed without a congestion signal (the CTP's CcHyperAiRate).",
+                          DataRateValue(DataRate("100Mbps")),
+                          MakeDataRateAccessor(&UbController::m_kvNodeRateHai),
+                          MakeDataRateChecker())
+            .AddAttribute("KvNodeByteThreshold",
+                          "1815e node credit: bytes without a congestion signal that turn the increase "
+                          "into the hyper increase (the CTP's CcByteCounterThreshold).",
+                          UintegerValue(10 * 1024 * 1024),
+                          MakeUintegerAccessor(&UbController::m_kvNodeByteThreshold),
+                          MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvNodeAlphaGain",
+                          "1815e node credit: gain of the alpha EWMA after a congestion signal "
+                          "(the CTP's CcAlphaGain).",
+                          DoubleValue(1.0 / 256.0),
+                          MakeDoubleAccessor(&UbController::m_kvNodeAlphaGain),
+                          MakeDoubleChecker<double>(0.0, 1.0))
+            .AddAttribute("KvNodeRateTimer",
+                          "1815e node credit: period of the rate increase (the CTP's CcRateIncreaseTimer).",
+                          TimeValue(MicroSeconds(55)),
+                          MakeTimeAccessor(&UbController::m_kvNodeRateTimer),
+                          MakeTimeChecker())
             .AddAttribute("KvChainGranularity",
                            "1815e request queue: one chain and one credit per requester node, or "
                            "one chain per (requester, QPN) sharing the node's KvChainCreditBytes "
@@ -957,6 +1037,11 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
         {
             OnKvCredit(kv.GetTaskId(), kv.GetQpn(), kv.GetLength());
         }
+        else if (KvAsuQueueEnabled() && m_kvNodeCredit)
+        {
+            // No credit in it: the 1825 only reports congestion on the requester's QP.
+            OnKvCongestion(kv.GetTaskId());
+        }
         break;
     case KvOpcode::KV_ACK:
         // The 1825 forwarded a push frame as an RDMA write and the requester's NIC acknowledged
@@ -1018,7 +1103,10 @@ UbController::KvChainFree(uint64_t key)
     KvChain& chain = m_kvChains[key];
     if (chain.total < 0)
     {
-        chain.total = static_cast<int64_t>(m_kvChainCreditBytes);
+        // With the node credit the requester's chain starts at its own size, not KvChainCreditBytes.
+        chain.total = static_cast<int64_t>(m_kvNodeCredit && m_kvChainGranularity == KV_CHAIN_NODE
+                                               ? m_kvCcCreditBaseBytes + KvCurCredit(static_cast<uint32_t>(key))
+                                               : m_kvChainCreditBytes);
         chain.free = chain.total;
     }
     return chain.free;
@@ -1048,13 +1136,13 @@ UbController::KvEnqueue(const KvReq& req)
     const uint64_t needed = KvStartCredit(req);
     // Whole-IO charging: a chain's credit never stays below one WQE of an IO waiting on it.
     // Per-unit charging: one unit is enough to start, the IO's credit may be any size.
-    if (!m_kvChargePerUnit && m_kvChains[key].total < static_cast<int64_t>(needed))
+    if (!KvPerUnit() && m_kvChains[key].total < static_cast<int64_t>(needed))
     {
         node += static_cast<int64_t>(needed) - m_kvChains[key].total;
         m_kvChains[key].total = static_cast<int64_t>(needed);
     }
     // Per-unit charging: a big IO takes the global credit per unit too, not at its start.
-    const bool bigAtStart = !m_kvChargePerUnit && req.length >= m_kvBigIoThresholdBytes;
+    const bool bigAtStart = !KvPerUnit() && req.length >= m_kvBigIoThresholdBytes;
     int64_t* big = bigAtStart ? &KvBigFree() : nullptr;
     int64_t* pool = m_kvChainGranularity == KV_CHAIN_QP ? &KvNodeFree(req.client) : nullptr;
     // Enough credit: charge it and read at once. A small IO needs its chain's credit (and its
@@ -1065,7 +1153,7 @@ UbController::KvEnqueue(const KvReq& req)
     {
         // Per-unit charging only tests that one unit is free here: every unit is charged when
         // it leaves (KvChargeUnit) and given back when the 1825 acknowledges it.
-        if (!m_kvChargePerUnit)
+        if (!KvPerUnit())
         {
             node -= static_cast<int64_t>(needed);
             if (pool != nullptr)
@@ -1111,7 +1199,8 @@ UbController::KvStartRead(const KvReq& req)
     record.qpn = req.qpn;
     record.offset = req.offset;
     record.length = req.length;
-    record.big = req.length >= m_kvBigIoThresholdBytes;
+    record.big = KvIsBig(req.client, req.length);
+    record.pushKey = KvTaskKey(req.taskId, req.ioIndex);
     const uint64_t ackId = ++m_kvAckNextId;
     m_kvAckRecords.emplace(ackId, std::move(record));
     m_kvAckByTask.emplace(req.taskId, ackId);
@@ -1180,10 +1269,10 @@ UbController::KvDequeue()
                 KvChain& chain = m_kvChains[key];
                 const KvReq head = chain.chain.front();
                 const uint64_t needed = KvStartCredit(head);
-                const bool big = !m_kvChargePerUnit && head.length >= m_kvBigIoThresholdBytes;
+                const bool big = !KvPerUnit() && head.length >= m_kvBigIoThresholdBytes;
                 // Whole-IO charging: a resize never strands an IO, the chain's credit covers at
                 // least one of its WQEs. Per-unit charging needs one unit, so nothing to raise.
-                if (!m_kvChargePerUnit && chain.total < static_cast<int64_t>(needed))
+                if (!KvPerUnit() && chain.total < static_cast<int64_t>(needed))
                 {
                     chain.free += static_cast<int64_t>(needed) - chain.total;
                     chain.total = static_cast<int64_t>(needed);
@@ -1195,7 +1284,7 @@ UbController::KvDequeue()
                     continue;
                 }
                 chain.chain.pop_front();
-                if (!m_kvChargePerUnit)
+                if (!KvPerUnit())
                 {
                     chain.free -= static_cast<int64_t>(needed);
                     pool -= static_cast<int64_t>(needed);
@@ -1230,10 +1319,10 @@ UbController::KvDequeue()
                 {
                     const KvReq head = entry.second.chain.front();
                     const uint64_t needed = KvStartCredit(head);
-                    const bool big = !m_kvChargePerUnit && head.length >= m_kvBigIoThresholdBytes;
+                    const bool big = !KvPerUnit() && head.length >= m_kvBigIoThresholdBytes;
                     // Whole-IO charging: a resize never strands an IO, the chain's credit covers
                     // at least one of its WQEs. Per-unit charging needs one unit only.
-                    if (!m_kvChargePerUnit && entry.second.total < static_cast<int64_t>(needed))
+                    if (!KvPerUnit() && entry.second.total < static_cast<int64_t>(needed))
                     {
                         node += static_cast<int64_t>(needed) - entry.second.total;
                         entry.second.total = static_cast<int64_t>(needed);
@@ -1243,7 +1332,7 @@ UbController::KvDequeue()
                         break;
                     }
                     entry.second.chain.pop_front();
-                    if (!m_kvChargePerUnit)
+                    if (!KvPerUnit())
                     {
                         node -= static_cast<int64_t>(needed);
                     }
@@ -1291,10 +1380,114 @@ UbController::KvPumpStarved()
     }
 }
 
+bool
+UbController::KvPerUnit() const
+{
+    return m_kvChargePerUnit || m_kvNodeCredit;
+}
+
+bool
+UbController::KvIsBig(uint32_t requester, uint64_t length) const
+{
+    if (!m_kvNodeCredit)
+    {
+        return length >= m_kvBigIoThresholdBytes;
+    }
+    // largeioth = curcredit / (beta + 1)
+    const double largeIoTh = static_cast<double>(KvCurCredit(requester)) / (m_kvNodeBeta + 1.0);
+    return static_cast<double>(length) >= largeIoTh;
+}
+
+uint64_t
+UbController::KvCurCredit(uint32_t requester) const
+{
+    const auto it = m_kvNodeCc.find(requester);
+    const uint64_t rateBps = it == m_kvNodeCc.end() || it->second.rateBps == 0
+                             ? m_kvNodeInitialRate.GetBitRate()
+                             : it->second.rateBps;
+    const Time rtt = it != m_kvNodeCc.end() && it->second.rtt > Time(0) ? it->second.rtt : m_kvNodeInitRtt;
+    // tpgcwnd = sending rate * round trip (bytes)
+    const double cwnd = static_cast<double>(rateBps) * rtt.GetSeconds() / 8.0;
+    // curcredit = tpgcwnd * readnandcycle / round trip, halved
+    const double sized = cwnd * static_cast<double>(m_kvNandCycle.GetNanoSeconds()) /
+                         static_cast<double>(std::max<int64_t>(1, rtt.GetNanoSeconds())) * m_kvNodeAlpha / 2.0;
+    const uint64_t bytes = sized <= 0.0 ? 0 : static_cast<uint64_t>(sized);
+    return std::min(bytes, m_kvCcMaxCreditBytes);
+}
+
+void
+UbController::KvResizeNode(uint32_t requester)
+{
+    // The node's credit is readcc_credit_base + curcredit; what running IOs hold stays charged.
+    const int64_t total = static_cast<int64_t>(m_kvCcCreditBaseBytes + KvCurCredit(requester));
+    KvChain& chain = m_kvChains[requester];
+    if (chain.total < 0)
+    {
+        chain.total = 0;
+        chain.free = 0;
+    }
+    chain.free += total - chain.total;
+    chain.total = total;
+    KvDequeue();
+}
+
+void
+UbController::OnKvCongestion(uint32_t requester)
+{
+    if (!m_kvNodeCredit)
+    {
+        return;
+    }
+    // As the CTP cuts its rate on a CNP: rate *= 1 - alpha / 2, alpha moves toward 1, and the
+    // increase timer runs on regardless of the CNPs.
+    KvNodeCc& state = m_kvNodeCc[requester];
+    if (state.rateBps == 0)
+    {
+        state.rateBps = m_kvNodeInitialRate.GetBitRate();
+    }
+    state.bytesSinceCut = 0;
+    const double cutFactor = 1.0 - state.alpha / 2.0;
+    state.rateBps =
+        std::max<uint64_t>(1, static_cast<uint64_t>(static_cast<double>(state.rateBps) * cutFactor));
+    state.alpha = (1.0 - m_kvNodeAlphaGain) * state.alpha + m_kvNodeAlphaGain;
+    if (!state.increaseEvent.IsPending())
+    {
+        state.increaseEvent = Simulator::Schedule(m_kvNodeRateTimer, &UbController::KvRateIncrease, this,
+                                                  requester);
+    }
+    KvResizeNode(requester);
+}
+
+void
+UbController::KvRateIncrease(uint32_t requester)
+{
+    const auto it = m_kvNodeCc.find(requester);
+    if (it == m_kvNodeCc.end())
+    {
+        return;
+    }
+    KvNodeCc& state = it->second;
+    state.increaseEvent = EventId();
+    const uint64_t step = state.bytesSinceCut >= m_kvNodeByteThreshold ? m_kvNodeRateHai.GetBitRate()
+                                                                      : m_kvNodeRateAi.GetBitRate();
+    const uint64_t lineRate = m_kvNodeLineRate.GetBitRate();
+    state.rateBps = std::min(state.rateBps + step, lineRate);
+    if (state.rateBps < lineRate)
+    {
+        state.increaseEvent =
+            Simulator::Schedule(m_kvNodeRateTimer, &UbController::KvRateIncrease, this, requester);
+    }
+    else
+    {
+        state.alpha = 1.0 / 256.0; // back at line rate: the CTP resets alpha
+    }
+    KvResizeNode(requester);
+}
+
 uint64_t
 UbController::KvStartCredit(const KvReq& req) const
 {
-    if (!m_kvChargePerUnit)
+    if (!KvPerUnit())
     {
         return req.length;
     }
@@ -1308,14 +1501,21 @@ UbController::KvChargeUnit(const KvPushTask& push, uint64_t bytes)
     // One unit leaves: it takes its credit from the requester's chain (and the node's pool with
     // per-QP chains, and the global credit for a big IO) until the 1825 acknowledges it.
     const int64_t need = static_cast<int64_t>(bytes);
-    int64_t& chain = KvChainFree(KvChainKey(push.dstNode, push.qpn));
+    const bool bigIo = KvIsBig(push.dstNode, push.wqeLength);
+    // With the node credit a big IO takes the global credit only.
+    int64_t* chain =
+        bigIo && m_kvNodeCredit ? nullptr : &KvChainFree(KvChainKey(push.dstNode, push.qpn));
     int64_t* pool = m_kvChainGranularity == KV_CHAIN_QP ? &KvNodeFree(push.dstNode) : nullptr;
-    int64_t* big = push.wqeLength >= m_kvBigIoThresholdBytes ? &KvBigFree() : nullptr;
-    if (chain < need || (pool != nullptr && *pool < need) || (big != nullptr && *big < need))
+    int64_t* big = bigIo ? &KvBigFree() : nullptr;
+    if ((chain != nullptr && *chain < need) || (pool != nullptr && *pool < need) ||
+        (big != nullptr && *big < need))
     {
         return false;
     }
-    chain -= need;
+    if (chain != nullptr)
+    {
+        *chain -= need;
+    }
     if (pool != nullptr)
     {
         *pool -= need;
@@ -1332,7 +1532,10 @@ UbController::KvReturnCredit(const KvAckRecord& record, uint64_t bytes)
 {
     // The requester's NIC took the data: its credit is free again, from the requester's chain
     // and, for a big IO, from the global credit.
-    KvChainFree(KvChainKey(record.client, record.qpn)) += static_cast<int64_t>(bytes);
+    if (!(record.big && m_kvNodeCredit))
+    {
+        KvChainFree(KvChainKey(record.client, record.qpn)) += static_cast<int64_t>(bytes);
+    }
     if (m_kvChainGranularity == KV_CHAIN_QP)
     {
         KvNodeFree(record.client) += static_cast<int64_t>(bytes);
@@ -1368,6 +1571,20 @@ UbController::OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes)
         if (record->second.released.insert(static_cast<uint32_t>(from)).second)
         {
             const uint64_t frameBytes = std::min<uint64_t>(bytes, record->second.length - from);
+            if (m_kvNodeCredit)
+            {
+                // The acknowledged frame starts a unit: push to ack is one round trip of the node.
+                const auto push = m_kvPushTasks.find(record->second.pushKey);
+                if (push != m_kvPushTasks.end())
+                {
+                    const auto t = push->second.unitTimes.find(static_cast<uint32_t>(from));
+                    if (t != push->second.unitTimes.end())
+                    {
+                        m_kvNodeCc[record->second.client].rtt = Simulator::Now() - t->second;
+                        push->second.unitTimes.erase(t);
+                    }
+                }
+            }
             KvReturnCredit(record->second, frameBytes);
             record->second.releasedBytes += frameBytes;
             freed = true;
@@ -1592,7 +1809,7 @@ UbController::PumpKvPush(uint64_t taskKey)
     {
         auto& [from, left] = push.ready.front();
         // Per-unit charging: the unit takes its credit once, when it first reaches the head.
-        if (m_kvChargePerUnit && !push.unitCharged)
+        if (KvPerUnit() && !push.unitCharged)
         {
             if (!KvChargeUnit(push, left))
             {
@@ -1600,6 +1817,11 @@ UbController::PumpKvPush(uint64_t taskKey)
                 return;
             }
             push.unitCharged = true;
+            if (m_kvNodeCredit)
+            {
+                push.unitTimes[static_cast<uint32_t>(from)] = Simulator::Now();
+                m_kvNodeCc[push.dstNode].bytesSinceCut += left;
+            }
         }
         while (left > 0)
         {

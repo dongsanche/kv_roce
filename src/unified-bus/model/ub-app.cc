@@ -883,6 +883,16 @@ UbApp::KvCcEnabled()
     return enabled;
 }
 
+bool
+UbApp::KvIpqcnEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_IPQCN", on) && on.Get();
+    }();
+    return enabled;
+}
+
 uint32_t
 UbApp::KvQpn(const UbTrafficGen::RuntimeTask& task)
 {
@@ -1252,7 +1262,8 @@ UbApp::HandleKvFrame(Ptr<Packet> frame,
             break;
         }
         KvRxTask& rx = it->second;
-        if (fecn && KvCcEnabled() && Simulator::Now() - rx.lastCnpTime >= m_kvCnpInterval)
+        if (fecn && (KvCcEnabled() || KvIpqcnEnabled()) &&
+            Simulator::Now() - rx.lastCnpTime >= m_kvCnpInterval)
         {
             SendKvCnp(taskId);
         }

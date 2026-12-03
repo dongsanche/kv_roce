@@ -124,6 +124,77 @@ UbDpu::GetTypeId()
                            UintegerValue(2 * 4140),
                            MakeUintegerAccessor(&UbDpu::m_roceEgressBytes),
                            MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvIpqcnCnpPeriod",
+                          "1825 RoCE IPQCN (UB_KV_IPQCN): the least time between two rate "
+                          "decreases for one destination NPU; the CNPs of all its QPs in that "
+                          "time count as one.",
+                          TimeValue(MicroSeconds(50)),
+                          MakeTimeAccessor(&UbDpu::m_kvIpqcnCnpPeriod),
+                          MakeTimeChecker())
+            .AddAttribute("KvIpqcnAlphaGain",
+                          "1825 RoCE IPQCN: g of the alpha update alpha = (1 - g) alpha + g after "
+                          "a decrease.",
+                          DoubleValue(1.0 / 256.0),
+                          MakeDoubleAccessor(&UbDpu::m_kvIpqcnAlphaGain),
+                          MakeDoubleChecker<double>(0.0, 1.0))
+            .AddAttribute("KvIpqcnLineRate",
+                          "1825 RoCE IPQCN: the most a destination NPU's sending rate may be.",
+                          DataRateValue(DataRate("400Gbps")),
+                          MakeDataRateAccessor(&UbDpu::m_kvIpqcnLineRate),
+                          MakeDataRateChecker())
+            .AddAttribute("KvIpqcnInitialRate",
+                          "1825 RoCE IPQCN: a destination NPU's sending rate until its first CNP.",
+                          DataRateValue(DataRate("400Gbps")),
+                          MakeDataRateAccessor(&UbDpu::m_kvIpqcnInitialRate),
+                          MakeDataRateChecker())
+            .AddAttribute("KvIpqcnMinRate",
+                          "1825 RoCE IPQCN: the least a destination NPU's sending rate may be "
+                          "cut to.",
+                          DataRateValue(DataRate("1Gbps")),
+                          MakeDataRateAccessor(&UbDpu::m_kvIpqcnMinRate),
+                          MakeDataRateChecker())
+            .AddAttribute("KvIpqcnRateAi",
+                          "1825 RoCE IPQCN: target rate increase per recovery event (DCQCN AI).",
+                          DataRateValue(DataRate("40Mbps")),
+                          MakeDataRateAccessor(&UbDpu::m_kvIpqcnRateAi),
+                          MakeDataRateChecker())
+            .AddAttribute("KvIpqcnRateHai",
+                          "1825 RoCE IPQCN: target rate increase per recovery event once both "
+                          "counters passed KvIpqcnFastRecovery (DCQCN HAI).",
+                          DataRateValue(DataRate("100Mbps")),
+                          MakeDataRateAccessor(&UbDpu::m_kvIpqcnRateHai),
+                          MakeDataRateChecker())
+            .AddAttribute("KvIpqcnTimer",
+                          "1825 RoCE IPQCN: period of the timer-driven rate increase (DCQCN "
+                          "rate increase timer).",
+                          TimeValue(MicroSeconds(55)),
+                          MakeTimeAccessor(&UbDpu::m_kvIpqcnTimer),
+                          MakeTimeChecker())
+            .AddAttribute("KvIpqcnByteThreshold",
+                          "1825 RoCE IPQCN: bytes sent without a CNP per byte-counter-driven rate "
+                          "increase (DCQCN byte counter).",
+                          UintegerValue(10 * 1024 * 1024),
+                          MakeUintegerAccessor(&UbDpu::m_kvIpqcnByteThreshold),
+                          MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvIpqcnFastRecovery",
+                          "1825 RoCE IPQCN: timer and byte events of fast recovery (DCQCN "
+                          "RPG_THRESHOLD); the hyper increase starts after that many of both.",
+                          UintegerValue(5),
+                          MakeUintegerAccessor(&UbDpu::m_kvIpqcnFastRecovery),
+                          MakeUintegerChecker<uint32_t>())
+            .AddAttribute("KvIpqcnBurstBytes",
+                          "1825 RoCE IPQCN: the most bytes a destination NPU's pacer may send at "
+                          "once.",
+                          UintegerValue(8 * 1024),
+                          MakeUintegerAccessor(&UbDpu::m_kvIpqcnBurstBytes),
+                          MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvCnpSignalOnly",
+                          "KV push: on a CNP the 1825 only tells the 1815e that the requester's QP "
+                          "met congestion; it computes no credit (the 1815e sizes its node credit "
+                          "itself, UbController::KvNodeCredit).",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&UbDpu::m_kvCnpSignalOnly),
+                          MakeBooleanChecker())
             .AddAttribute("KvCnpFactor",
                            "KV-push scheme 1: multiplier applied to the QP's recent forwarded bytes.",
                            DoubleValue(1.0),
@@ -994,6 +1065,15 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
     {
         if (kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_CNP))
         {
+            if (KvIpqcnEnabled())
+            {
+                KvIpqcnOnCnp(scna); // the destination address of the data is congested
+            }
+            if (m_kvCnpSignalOnly)
+            {
+                SendKvCnpSignal(packet, outPort);
+                return true;
+            }
             return !KvCcEnabled() || HandleKvCcFrame(packet, outPort);
         }
         if (kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_ACK))
@@ -1385,6 +1465,31 @@ UbDpu::KvAsuQueueEnabled()
     return enabled;
 }
 
+void
+UbDpu::SendKvCnpSignal(Ptr<Packet> cnp, uint32_t outPort)
+{
+    (void)outPort;
+    UbDatalinkPacketHeader dlHeader;
+    UbCna16NetworkHeader cnaHeader;
+    UbKvHeader kvHeader;
+    Ptr<Packet> view = cnp->Copy();
+    view->RemoveHeader(dlHeader);
+    view->RemoveHeader(cnaHeader);
+    view->RemoveHeader(kvHeader);
+    const uint32_t requester = utils::Cna16ToNodeId(cnaHeader.GetScna());
+    const uint32_t qpn = kvHeader.GetQpn();
+    const auto asu = m_kvQpAsu.find(KvQpKey(requester, qpn));
+    if (asu == m_kvQpAsu.end())
+    {
+        return; // not one of this gateway's QPs
+    }
+    // One waiting word per requester node: CNPs of its QPs that arrive while it waits count once.
+    KvCreditPending& pending = m_kvCreditPending[KvQpKey(asu->second.first, requester)];
+    pending = KvCreditPending{asu->second.second, kvHeader.GetVl(), asu->second.first, requester, qpn, 0,
+                              false};
+    FlushKvCredits();
+}
+
 bool
 UbDpu::SendKvCredit(uint32_t ubPort,
                     uint8_t vl,
@@ -1448,7 +1553,7 @@ UbDpu::QueueKvCredit(uint32_t ubPort,
     // Not sent now (the UB egress had no room): one pending word per QP, replaced by a newer
     // one, sent when an egress drains.
     KvCreditPending& pending = m_kvCreditPending[KvQpKey(asuNode, KvQpKey(requester, qpn))];
-    pending = KvCreditPending{ubPort, vl, asuNode, requester, qpn, credit};
+    pending = KvCreditPending{ubPort, vl, asuNode, requester, qpn, credit, true};
     FlushKvCredits();
 }
 
@@ -1464,7 +1569,7 @@ UbDpu::FlushKvCredits()
     while (it != m_kvCreditPending.end())
     {
         const KvCreditPending& c = it->second;
-        if (SendKvCredit(c.ubPort, c.vl, c.asuNode, c.requester, c.qpn, true, c.credit))
+        if (SendKvCredit(c.ubPort, c.vl, c.asuNode, c.requester, c.qpn, c.withCredit, c.credit))
         {
             it = m_kvCreditPending.erase(it);
         }
@@ -1683,7 +1788,30 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
     {
         return false; // RoCE PFC has paused this VL on this port: hold in the receive buffer
     }
-    const PendingPacket front = lane->second.front();
+    // IPQCN: the lane holds the frames of several NPUs; send the first whose NPU's pacer
+    // lets it (otherwise a slowed NPU would hold back the others behind its frames).
+    size_t pick = 0;
+    if (KvIpqcnEnabled())
+    {
+        const size_t limit = std::min<size_t>(lane->second.size(), 128);
+        while (pick < limit && !KvIpqcnHasToken(lane->second[pick].kvNpu,
+                                                lane->second[pick].packet->GetSize()))
+        {
+            ++pick;
+        }
+        if (pick == limit)
+        {
+            Time wait = Time::Max();
+            for (size_t k = 0; k < limit; ++k)
+            {
+                wait = std::min(wait,
+                                KvIpqcnWaitTime(lane->second[k].kvNpu, lane->second[k].packet->GetSize()));
+            }
+            ScheduleKvLaneRetry(portId, vl, wait); // the pacer schedules the retry
+            return false;
+        }
+    }
+    const PendingPacket front = lane->second[pick];
     Ptr<UbEgressQueue> egress = outDevice->GetUbQueue();
     if (egress != nullptr && !egress->CanEnqueue(front.packet->GetSize()))
     {
@@ -1700,8 +1828,14 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
     }
     // Off the lane before the transmit trigger: an idle port sends at once and refills itself
     // through OnEgressQueueDrained, which must not see this frame at the lane head again.
-    lane->second.pop_front();
+    lane->second.erase(lane->second.begin() + static_cast<std::ptrdiff_t>(pick));
     outDevice->TriggerTransmit();
+    if (KvIpqcnEnabled())
+    {
+        const uint32_t sent = static_cast<uint32_t>(front.packet->GetSize());
+        KvIpqcnTakeToken(front.kvNpu, sent);
+        KvIpqcnOnSent(front.kvNpu, sent);
+    }
     if (KvCcEnabled() && front.kvBytes > 0)
     {
         // Scheme 1: the QP's recent forwarded bytes size its credit at the next CNP; the new
@@ -1797,6 +1931,156 @@ UbDpu::KvLaneToken(uint32_t port, uint8_t vl, uint32_t bytes)
     // never sooner than the simulator's time step: a zero-delay retry would spin
     ScheduleKvLaneRetry(port, vl, Seconds(std::max(1e-9, (bytes - pacer.tokens) / rate)));
     return false;
+}
+
+bool
+UbDpu::KvIpqcnEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_IPQCN", on) && on.Get();
+    }();
+    return enabled;
+}
+
+void
+UbDpu::KvIpqcnOnCnp(uint32_t npu)
+{
+    KvIpqcnState& state = m_kvIpqcn[npu];
+    const uint64_t lineRate = m_kvIpqcnLineRate.GetBitRate();
+    const Time now = Simulator::Now();
+    if (state.currentBps == 0)
+    {
+        state.currentBps = std::min(m_kvIpqcnInitialRate.GetBitRate(), lineRate);
+        state.targetBps = state.currentBps;
+        state.lastCut = now - m_kvIpqcnCnpPeriod;
+    }
+    // The NPU's QPs each send their own CNPs: within one period they count as one congestion.
+    if (now - state.lastCut < m_kvIpqcnCnpPeriod)
+    {
+        return;
+    }
+    state.lastCut = now;
+    state.targetBps = state.currentBps;
+    state.currentBps = std::max<uint64_t>(
+        m_kvIpqcnMinRate.GetBitRate(),
+        static_cast<uint64_t>(static_cast<double>(state.currentBps) * (1.0 - state.alpha / 2.0)));
+    state.alpha = (1.0 - m_kvIpqcnAlphaGain) * state.alpha + m_kvIpqcnAlphaGain;
+    state.timeEvents = 0;
+    state.byteEvents = 0;
+    state.bytesSinceEvent = 0;
+    if (!state.timerEvent.IsPending())
+    {
+        state.timerEvent = Simulator::Schedule(m_kvIpqcnTimer, &UbDpu::KvIpqcnOnTimer, this, npu);
+    }
+}
+
+void
+UbDpu::KvIpqcnIncrease(uint32_t npu)
+{
+    const auto it = m_kvIpqcn.find(npu);
+    if (it == m_kvIpqcn.end())
+    {
+        return;
+    }
+    KvIpqcnState& state = it->second;
+    const uint64_t lineRate = m_kvIpqcnLineRate.GetBitRate();
+    if (state.timeEvents <= m_kvIpqcnFastRecovery && state.byteEvents <= m_kvIpqcnFastRecovery)
+    {
+        state.currentBps = (state.currentBps + state.targetBps) / 2; // fast recovery
+    }
+    else
+    {
+        const bool hyper = state.timeEvents > m_kvIpqcnFastRecovery &&
+                           state.byteEvents > m_kvIpqcnFastRecovery;
+        const uint64_t step = hyper ? m_kvIpqcnRateHai.GetBitRate() : m_kvIpqcnRateAi.GetBitRate();
+        state.targetBps = std::min(state.targetBps + step, lineRate);
+        state.currentBps = (state.currentBps + state.targetBps) / 2;
+    }
+}
+
+void
+UbDpu::KvIpqcnOnTimer(uint32_t npu)
+{
+    const auto it = m_kvIpqcn.find(npu);
+    if (it == m_kvIpqcn.end())
+    {
+        return;
+    }
+    KvIpqcnState& state = it->second;
+    state.timerEvent = EventId();
+    ++state.timeEvents;
+    ++state.timeEvents;
+    KvIpqcnIncrease(npu);
+    if (state.currentBps < m_kvIpqcnLineRate.GetBitRate())
+    {
+        state.timerEvent = Simulator::Schedule(m_kvIpqcnTimer, &UbDpu::KvIpqcnOnTimer, this, npu);
+    }
+    else
+    {
+        state.alpha = 1.0; // back at line rate: a new congestion cuts as a first one would
+    }
+}
+
+void
+UbDpu::KvIpqcnOnSent(uint32_t npu, uint32_t bytes)
+{
+    const auto it = m_kvIpqcn.find(npu);
+    if (it == m_kvIpqcn.end() || m_kvIpqcnByteThreshold == 0)
+    {
+        return;
+    }
+    KvIpqcnState& state = it->second;
+    state.bytesSinceEvent += bytes;
+    if (state.bytesSinceEvent >= m_kvIpqcnByteThreshold)
+    {
+        state.bytesSinceEvent -= m_kvIpqcnByteThreshold;
+        ++state.byteEvents;
+        KvIpqcnIncrease(npu);
+    }
+}
+
+bool
+UbDpu::KvIpqcnHasToken(uint32_t npu, uint32_t bytes)
+{
+    KvIpqcnState& state = m_kvIpqcn[npu];
+    const Time now = Simulator::Now();
+    if (state.last != now)
+    {
+        // The bucket holds a burst, but never less than the frame asking (else a frame larger
+        // than the burst would never fit).
+        const double burst = static_cast<double>(std::max<uint64_t>(m_kvIpqcnBurstBytes, bytes));
+        if (state.last.IsZero() && state.tokens == 0.0)
+        {
+            state.tokens = burst;
+        }
+        const uint64_t rateBps = state.currentBps > 0 ? state.currentBps
+                                                     : std::min(m_kvIpqcnInitialRate.GetBitRate(),
+                                                                m_kvIpqcnLineRate.GetBitRate());
+        state.tokens = std::min(burst, state.tokens + (now - state.last).GetSeconds() *
+                                                   static_cast<double>(rateBps) / 8.0);
+        state.last = now;
+    }
+    return state.tokens + 1e-6 >= static_cast<double>(bytes);
+}
+
+Time
+UbDpu::KvIpqcnWaitTime(uint32_t npu, uint32_t bytes) const
+{
+    const auto it = m_kvIpqcn.find(npu);
+    const uint64_t rateBps = it != m_kvIpqcn.end() && it->second.currentBps > 0
+                                 ? it->second.currentBps
+                                 : std::min(m_kvIpqcnInitialRate.GetBitRate(), m_kvIpqcnLineRate.GetBitRate());
+    const double tokens = it != m_kvIpqcn.end() ? it->second.tokens : 0.0;
+    const double rate = static_cast<double>(rateBps) / 8.0;
+    return Seconds(rate > 0.0 ? std::max(1e-9, (static_cast<double>(bytes) - tokens) / rate) : 1e-9);
+}
+
+void
+UbDpu::KvIpqcnTakeToken(uint32_t npu, uint32_t bytes)
+{
+    KvIpqcnState& state = m_kvIpqcn[npu];
+    state.tokens = std::max(0.0, state.tokens - static_cast<double>(bytes));
 }
 
 void
@@ -1988,6 +2272,11 @@ UbDpu::DoDispose()
 {
     m_allocEvent.Cancel();
     m_retryEvent.Cancel();
+    for (auto& entry : m_kvIpqcn)
+    {
+        entry.second.timerEvent.Cancel();
+    }
+    m_kvIpqcn.clear();
     m_flowStates.clear();
     m_portSides.clear();
     UbSwitch::DoDispose();

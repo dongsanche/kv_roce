@@ -69,6 +69,7 @@ public:
         // back (the IO's units are not merged).
         std::deque<std::pair<uint64_t, uint64_t>> ready;
         bool unitCharged{false}; // KvChargePerUnit: the head ready unit holds its credit
+        std::map<uint32_t, Time> unitTimes; // KvNodeCredit: unit start -> when its credit was taken
         uint32_t unitsTotal{0};  // SSD units of the current read of this IO
         uint32_t unitsPushed{0}; // units pushed to the fabric
     };
@@ -82,6 +83,7 @@ public:
         uint32_t offset{0};   // IO start within the request
         uint64_t length{0};
         bool big{false};      // also holds the global big-IO credit
+        uint64_t pushKey{0};  // KvNodeCredit: the push task, for its round-trip samples
         std::set<uint32_t> released; // frame starts (bytes from the IO start) already acknowledged
         uint64_t releasedBytes{0};   // credit given back so far
     };
@@ -117,8 +119,31 @@ public:
         int64_t free{0};         // part of it no running IO holds
         std::deque<KvReq> chain; // small IOs short of this credit; big IOs short of this or the global credit
     };
+    // Node credit (KvNodeCredit): the 1825 only signals congestion, the 1815e sizes each
+    // requester node's credit itself from a DCQCN sending rate kept as the CTP keeps its own:
+    //   curcredit  = (tpgcwnd * readnandcycle / tpgrtt) / 2, at most KvCcMaxCreditBytes
+    //   tpgcwnd    = sending rate * latest round trip
+    //   largeioth  = curcredit / (beta + 1): from this size up an IO takes the global credit only
+    //   total      = KvCcCreditBaseBytes + curcredit: the node's credit for smaller IOs
+    struct KvNodeCc
+    {
+        uint64_t rateBps{0};           // sending rate, bits/s; 0 = not started (KvNodeInitialRate)
+        double alpha{1.0 / 256.0};     // CTP alpha EWMA: the cut deepens while CNPs keep coming
+        uint64_t bytesSinceCut{0};     // bytes pushed since the last CNP (hyper increase past a threshold)
+        Time rtt{0};                   // latest push-to-ack round trip
+        EventId increaseEvent;
+    };
     static bool KvCcEnabled();
     static bool KvAsuQueueEnabled();
+    // Credit is taken per unit: KvChargePerUnit, or the node credit (its size may be any number of units).
+    bool KvPerUnit() const;
+    // An IO at least the big-IO threshold: KvBigIoThresholdBytes, or with the node credit the
+    // requester's largeioth. It takes the global credit; only without the node credit its node's too.
+    bool KvIsBig(uint32_t requester, uint64_t length) const;
+    uint64_t KvCurCredit(uint32_t requester) const;
+    void KvResizeNode(uint32_t requester);
+    void OnKvCongestion(uint32_t requester);
+    void KvRateIncrease(uint32_t requester);
     static uint64_t KvQpKey(uint32_t requester, uint32_t qpn);
     uint64_t KvChainKey(uint32_t requester, uint32_t qpn);
     int64_t& KvBigFree();
@@ -170,6 +195,21 @@ public:
     bool m_kvEgressIoBurstApplied{false};
     bool m_kvChargePerUnit{false};
     Time m_kvQueueCheckInterval{MicroSeconds(10)};
+    std::map<uint32_t, KvNodeCc> m_kvNodeCc; // requester node -> its sending rate and round trip
+    bool m_kvNodeCredit{false};
+    double m_kvNodeAlpha{1.0};
+    double m_kvNodeBeta{1.0};
+    uint64_t m_kvCcMaxCreditBytes{4 * 1024 * 1024};
+    uint64_t m_kvCcCreditBaseBytes{16 * 1024};
+    Time m_kvNandCycle{MicroSeconds(73)};
+    Time m_kvNodeInitRtt{MicroSeconds(5)}; // round trip until the node's first sample
+    DataRate m_kvNodeLineRate;
+    DataRate m_kvNodeInitialRate;
+    DataRate m_kvNodeRateAi;
+    DataRate m_kvNodeRateHai;
+    uint64_t m_kvNodeByteThreshold{10 * 1024 * 1024};
+    double m_kvNodeAlphaGain{1.0 / 256.0};
+    Time m_kvNodeRateTimer{MicroSeconds(55)};
 
     static TypeId GetTypeId();
 

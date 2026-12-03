@@ -263,6 +263,7 @@ class UbDpu : public UbSwitch
         uint32_t requester{0};
         uint32_t qpn{0};
         uint64_t credit{0};
+        bool withCredit{true}; // false: the frame only reports congestion (KvCnpSignalOnly)
     };
     std::map<uint64_t, KvCreditPending> m_kvCreditPending; // (1815e, requester, QPN) -> word
     void QueueKvCredit(uint32_t ubPort,
@@ -316,6 +317,55 @@ class UbDpu : public UbSwitch
     uint64_t m_roceEgressBytes{2 * 4140};
     double m_kvCnpFactor{1.0};
     double m_kvPfcCreditFactor{0.0}; // 0 = a PFC pause does not press the credit
+    // IPQCN on the RoCE side (UB_KV_IPQCN): the 1825 paces its RoCE egress per destination
+    // address (requester NPU). Every QP and egress VL toward one NPU shares one sending rate,
+    // so the CNPs of any of its QPs slow all of its traffic together:
+    //   decrease: at most one per KvIpqcnCnpPeriod however many CNPs arrive:
+    //             target = current, current *= 1 - alpha / 2, alpha = (1 - g) alpha + g
+    //   increase: per KvIpqcnTimer tick or per KvIpqcnByteThreshold bytes sent without a CNP;
+    //             fast recovery (current + target) / 2 for the first KvIpqcnFastRecovery
+    //             events of each kind, then target += KvIpqcnRateAi (KvIpqcnRateHai once both
+    //             counters passed KvIpqcnFastRecovery) and current = (current + target) / 2;
+    //             at most KvIpqcnLineRate.
+    // A token bucket (burst KvIpqcnBurstBytes) enforces the rate on the frames toward that NPU.
+    struct KvIpqcnState
+    {
+        uint64_t currentBps{0}; // 0 = this NPU had no traffic yet: starts at KvIpqcnInitialRate
+        uint64_t targetBps{0};
+        double alpha{1.0};
+        Time lastCut{0};
+        uint32_t timeEvents{0};
+        uint32_t byteEvents{0};
+        uint64_t bytesSinceEvent{0};
+        EventId timerEvent;
+        double tokens{0}; // the pacer's bucket
+        Time last{0};
+    };
+    std::map<uint32_t, KvIpqcnState> m_kvIpqcn; // requester NPU -> its sending rate and pacer
+    static bool KvIpqcnEnabled();
+    void KvIpqcnOnCnp(uint32_t npu);
+    void KvIpqcnIncrease(uint32_t npu);
+    void KvIpqcnOnTimer(uint32_t npu);
+    void KvIpqcnOnSent(uint32_t npu, uint32_t bytes);
+    // Refill the NPU's bucket with the time passed; tell whether a frame of this size fits.
+    bool KvIpqcnHasToken(uint32_t npu, uint32_t bytes);
+    Time KvIpqcnWaitTime(uint32_t npu, uint32_t bytes) const;
+    void KvIpqcnTakeToken(uint32_t npu, uint32_t bytes);
+    Time m_kvIpqcnCnpPeriod{MicroSeconds(50)};
+    double m_kvIpqcnAlphaGain{1.0 / 256.0};
+    DataRate m_kvIpqcnLineRate{"400Gbps"};
+    DataRate m_kvIpqcnInitialRate{"400Gbps"};
+    DataRate m_kvIpqcnMinRate{"1Gbps"};
+    DataRate m_kvIpqcnRateAi{"40Mbps"};
+    DataRate m_kvIpqcnRateHai{"100Mbps"};
+    Time m_kvIpqcnTimer{MicroSeconds(55)};
+    uint64_t m_kvIpqcnByteThreshold{10 * 1024 * 1024};
+    uint32_t m_kvIpqcnFastRecovery{5};
+    uint64_t m_kvIpqcnBurstBytes{8 * 1024};
+    bool m_kvCnpSignalOnly{false};   // a CNP is only reported to the 1815e, no credit is computed here
+    // KvCnpSignalOnly: tell the 1815e that the requester's QP met congestion (a KV_CREDIT frame
+    // without a credit); at most one such word per requester node waits for the UB egress.
+    void SendKvCnpSignal(Ptr<Packet> cnp, uint32_t outPort);
     // Scheme 1: a PFC pause of (port, vl) presses the credits of the requesters it holds.
     void KvPressOnPfcPause(uint32_t portId, uint8_t vl);
     Time m_kvGrowQuiet{MicroSeconds(50)};

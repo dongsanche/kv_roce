@@ -203,6 +203,8 @@ private:
     };
     static uint32_t KvTotalSeq(const KvRxTask& rx);
     static bool KvCcEnabled();
+    // The 1825s run RoCE IPQCN on the pushed data: the requester echoes CNPs for marked data.
+    static bool KvIpqcnEnabled();
     uint32_t KvQpn(const UbTrafficGen::RuntimeTask& task);
     void SendKvCnp(uint32_t taskId);
     void SendKvAck(const UbKvHeader& data, uint32_t asuNode, uint16_t dstPort);

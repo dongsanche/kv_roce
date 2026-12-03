@@ -639,6 +639,14 @@ private:
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
 
+    ns3::GlobalValue g_kv_ipqcn =
+        ns3::GlobalValue("UB_KV_IPQCN",
+                         "KV-push RoCE IPQCN: the 1825 paces its RoCE egress per destination NPU "
+                         "(all its QPs and VLs share one sending rate) and adjusts that rate as "
+                         "DCQCN does on the CNPs the NPU sends for FECN-marked data.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
     ns3::GlobalValue g_kv_pfc_bp =
         ns3::GlobalValue("UB_KV_PFC_BP",
                          "KV-push: a PFC pause at the 1825 stops its RoCE egress for that VL and "

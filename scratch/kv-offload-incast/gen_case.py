@@ -75,6 +75,13 @@ default ns3::UbController::KvBigCreditBytes "{kv_big_credit}"
 default ns3::UbController::KvSsdReadUnitBytes "{kv_ssd_read_unit}"
 default ns3::UbController::KvEgressIoBurstBytes "{kv_egress_io_burst}"
 default ns3::UbController::KvChainGranularity "{kv_chain_granularity}"
+default ns3::UbDpu::KvCnpSignalOnly "{kv_node_credit}"
+default ns3::UbController::KvNodeCredit "{kv_node_credit}"
+default ns3::UbController::KvNodeAlpha "{kv_node_alpha}"
+default ns3::UbController::KvNodeBeta "{kv_node_beta}"
+default ns3::UbController::KvCcMaxCreditBytes "{kv_cc_max_credit}"
+default ns3::UbController::KvCcCreditBaseBytes "{kv_cc_credit_base}"
+default ns3::UbController::KvNandCycle "{kv_nand_cycle}"
 default ns3::UbDpu::KvCreditPerQp "{kv_credit_per_qp}"
 default ns3::UbDpu::KvCreditIncast "{kv_credit_incast}"
 default ns3::UbDpu::KvGlobalCreditDynamic "{kv_global_credit_dynamic}"
@@ -164,6 +171,16 @@ global UB_UNION_STATIC_INGRESS_MAP "{union_static_map}"
 global UB_PULL_MODE "{pull_mode}"
 global UB_KV_PUSH_MODE "{kv_push_mode}"
 global UB_KV_CC "{kv_cc}"
+global UB_KV_IPQCN "{kv_ipqcn}"
+default ns3::UbDpu::KvIpqcnCnpPeriod "{kv_ipqcn_cnp_period}"
+default ns3::UbDpu::KvIpqcnAlphaGain "{kv_ipqcn_alpha_gain}"
+default ns3::UbDpu::KvIpqcnLineRate "{kv_ipqcn_line_rate}"
+default ns3::UbDpu::KvIpqcnInitialRate "{kv_ipqcn_initial_rate}"
+default ns3::UbDpu::KvIpqcnMinRate "{kv_ipqcn_min_rate}"
+default ns3::UbDpu::KvIpqcnRateAi "{kv_ipqcn_rate_ai}"
+default ns3::UbDpu::KvIpqcnRateHai "{kv_ipqcn_rate_hai}"
+default ns3::UbDpu::KvIpqcnTimer "{kv_ipqcn_timer}"
+default ns3::UbDpu::KvIpqcnBurstBytes "{kv_ipqcn_burst}"
 global UB_KV_PFC_BP "{kv_pfc_bp}"
 global UB_KV_ASU_QUEUE "{kv_asu_queue}"
 default ns3::UbDpu::PullMode "{pull_mode}"
@@ -515,6 +532,30 @@ def main(argv):
                    help="KV-push congestion scheme 1: the NPU echoes CNPs for FECN-marked data, "
                         "the 1825 turns them into a per-QP byte credit carried on the CQE, and "
                         "the 1815e starts a WQE only while the QP's outstanding WQEs fit in it")
+    p.add_argument("--kv-ipqcn", action="store_true",
+                   help="RoCE side IPQCN: the 1825 paces its RoCE egress per destination NPU "
+                        "(all its QPs and VLs share one sending rate). The NPU echoes CNPs for "
+                        "FECN-marked data; the 1825 cuts that NPU's rate as DCQCN does (at most "
+                        "once per --kv-ipqcn-cnp-period however many CNPs) and raises it back "
+                        "by timer and byte counter")
+    p.add_argument("--kv-ipqcn-cnp-period", default="50us",
+                   help="IPQCN: least time between two rate cuts of one destination NPU")
+    p.add_argument("--kv-ipqcn-alpha-gain", type=float, default=1.0 / 256.0,
+                   help="IPQCN: g of alpha = (1 - g) alpha + g after a rate cut")
+    p.add_argument("--kv-ipqcn-line-rate", default="400Gbps",
+                   help="IPQCN: most a destination NPU's sending rate may be")
+    p.add_argument("--kv-ipqcn-initial-rate", default="400Gbps",
+                   help="IPQCN: a destination NPU's sending rate until its first CNP")
+    p.add_argument("--kv-ipqcn-min-rate", default="1Gbps",
+                   help="IPQCN: least a destination NPU's sending rate may be cut to")
+    p.add_argument("--kv-ipqcn-rate-ai", default="40Mbps",
+                   help="IPQCN: target rate increase per recovery event")
+    p.add_argument("--kv-ipqcn-rate-hai", default="100Mbps",
+                   help="IPQCN: target rate increase per recovery event in hyper increase")
+    p.add_argument("--kv-ipqcn-timer", default="55us",
+                   help="IPQCN: period of the timer-driven rate increase")
+    p.add_argument("--kv-ipqcn-burst", default="8KB",
+                   help="IPQCN: most bytes one destination NPU's pacer sends at once")
     p.add_argument("--kv-request-queue-cap", type=int, default=4096,
                    help="1825 request queue capacity per VL: requests beyond it are dropped. "
                         "Every NPU issues all of its requests at once, so it must hold the "
@@ -543,6 +584,21 @@ def main(argv):
     p.add_argument("--kv-chain-credit", default="2MB",
                    help="1815e request queue: credit each node's IOs hold at most (one chain per "
                         "requester node; per QP the chains share it)")
+    p.add_argument("--kv-node-credit", action="store_true",
+                   help="node credit: the 1825 only reports a QP's CNP to the 1815e, which keeps a "
+                        "DCQCN rate per requester node and sizes the node's credit itself: "
+                        "curcredit = rate * round trip * nand cycle / round trip / 2")
+    p.add_argument("--kv-node-alpha", type=float, default=1.0,
+                   help="node credit: alpha, multiplier on curcredit")
+    p.add_argument("--kv-node-beta", type=float, default=1.0,
+                   help="node credit: beta; largeioth = curcredit / (beta + 1), from which an IO "
+                        "takes the global big-IO credit only")
+    p.add_argument("--kv-cc-max-credit", default="4MB",
+                   help="node credit: read_ccmax_credit, the most curcredit may be")
+    p.add_argument("--kv-cc-credit-base", default="16KB",
+                   help="node credit: readcc_credit_base; a node's credit is this plus curcredit")
+    p.add_argument("--kv-nand-cycle", default="73us",
+                   help="node credit: readnandcycle, one read cycle of the SSD's NAND")
     p.add_argument("--kv-credit-grow", default="128KB",
                    help="scheme 1: bytes added to a QP's credit by the 1825 after --kv-grow-quiet "
                         "without a CNP, carried to the 1815e on the next RDMA completion")
@@ -833,7 +889,17 @@ def main(argv):
                                                   kv_reread_whole_tail="false" if args.kv_reread_holes else "true",
                                                   kv_max_retrans=args.kv_max_retrans,
                                                   kv_request_queue_cap=args.kv_request_queue_cap,
-                                                  kv_cc="true" if args.kv_cc else "false",
+                                                  kv_cc="true" if (args.kv_cc or args.kv_node_credit) else "false",
+                                                  kv_ipqcn="true" if args.kv_ipqcn else "false",
+                                                  kv_ipqcn_cnp_period=args.kv_ipqcn_cnp_period,
+                                                  kv_ipqcn_alpha_gain=args.kv_ipqcn_alpha_gain,
+                                                  kv_ipqcn_line_rate=args.kv_ipqcn_line_rate,
+                                                  kv_ipqcn_initial_rate=args.kv_ipqcn_initial_rate,
+                                                  kv_ipqcn_min_rate=args.kv_ipqcn_min_rate,
+                                                  kv_ipqcn_rate_ai=args.kv_ipqcn_rate_ai,
+                                                  kv_ipqcn_rate_hai=args.kv_ipqcn_rate_hai,
+                                                  kv_ipqcn_timer=args.kv_ipqcn_timer,
+                                                  kv_ipqcn_burst=parse_bytes(args.kv_ipqcn_burst),
                                                   kv_pfc_bp="true" if args.kv_pfc_bp else "false",
                                                   kv_asu_queue="true" if (args.kv_asu_queue or args.kv_cc) else "false",
                                                   kv_cnp_window=args.kv_cnp_window,
@@ -847,6 +913,12 @@ def main(argv):
                                                   kv_charge_per_unit="true" if args.kv_charge_per_unit else "false",
                                                   kv_big_credit=parse_bytes(args.kv_big_credit),
                                                   kv_credit_grow=parse_bytes(args.kv_credit_grow),
+                                                  kv_node_credit="true" if args.kv_node_credit else "false",
+                                                  kv_node_alpha=args.kv_node_alpha,
+                                                  kv_node_beta=args.kv_node_beta,
+                                                  kv_cc_max_credit=parse_bytes(args.kv_cc_max_credit),
+                                                  kv_cc_credit_base=parse_bytes(args.kv_cc_credit_base),
+                                                  kv_nand_cycle=args.kv_nand_cycle,
                                                   kv_ssd_read_unit=parse_bytes(args.kv_ssd_read_unit),
                                                   kv_egress_io_burst=parse_bytes(args.kv_egress_io_burst),
                                                   kv_chain_granularity=args.kv_chain_granularity.upper(),
