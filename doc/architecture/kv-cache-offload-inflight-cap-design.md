@@ -548,7 +548,11 @@ sequenceDiagram
     D-->>A: 10. 确认转给 1815e（不用于控制发送）
 ```
 
-**分支方案二（`KvIoSlotGap`）：大 IO 整个交给 SSD，控制点在时间片**
+**分支方案二（`KvIoSlotGap`）：大 IO 整个交给 SSD，控制点在时间片；小 IO 按单元分圈**
+
+大 IO 指 128KB 及以上的 IO。两种 IO 在 1815e 上走的是不同的规则，下面分别画出。
+
+大 IO（以一个 1MB IO 为例，每个 ASU 发往一个 NPU 的数据算一条流）：
 
 ```mermaid
 sequenceDiagram
@@ -559,17 +563,37 @@ sequenceDiagram
     participant SSD
     N->>D: 1. KV_READ_REQ（一个 1MB IO）
     D->>A: 2. 放行请求，经 union
-    A->>A: 3. 控制点：现在是这条流的时间片吗（每 336µs 一次）？<br/>不是就等到时间片
-    A->>SSD: 4. 把这个 IO 的 256 个单元一次全部交给 SSD
-    SSD-->>A: 5. 由一块盘服务，单元成批读回（约 93Gbps）
-    A->>D: 6. 读回就推送 KV_DATA，不检查未确认的字节数
+    A->>A: 3. 控制点：现在是这条流的时间片吗？<br/>每条流每 336µs 轮到一次，一次只能开始读 1 个大 IO；<br/>没轮到就等，IO 排在这条流的队列里
+    A->>SSD: 4. 轮到后，把这个 IO 的 256 个单元一次全部交给 SSD
+    SSD-->>A: 5. 这个 IO 由一块盘服务，256 个单元按顺序读回，<br/>读回期间这条流约 93Gbps
+    A->>D: 6. 每读回一个单元就推送一个 KV_DATA，不检查未确认的字节数
     D->>S: 7. 转成 RDMA write 发往交换机
-    S->>S: 8. 几条流同时读回时，入口队列超过约 1.5MB
-    S-->>D: 9. PFC 暂停（每次中位数 0.41µs），回落后恢复
+    S->>S: 8. 几条流的大 IO 同时在读回时，入口队列超过约 1.5MB
+    S-->>D: 9. PFC 暂停（每次中位数 0.41µs），队列回落后恢复
     S->>N: 10. 转发给 NPU
-    N-->>D: 11. KV_ACK
-    D-->>A: 12. 确认转给 1815e（不用于控制发送）
-    Note over A,SSD: 小于 128KB 的 IO 按分支方案一的方式读
+    N-->>D: 11. KV_ACK（每个数据帧一个）
+    D-->>A: 12. 确认转给 1815e，不用于控制发送
+```
+
+发往同一个 NPU 的 8 条流的时间片相隔 42µs，先后顺序按 ASU 的节点编号排列，所以各条流的大 IO 是一个接一个开始读的。
+
+小 IO（128KB 以下，以一个 64KB IO 为例）：
+
+```mermaid
+sequenceDiagram
+    participant N as NPU
+    participant D as 1825
+    participant A as 1815e
+    participant SSD
+    N->>D: 1. KV_READ_REQ（一个 64KB IO，共 16 个单元）
+    D->>A: 2. 放行请求，经 union
+    A->>A: 3. 控制点：这条流这一圈（8µs）交给 SSD 的单元<br/>到 6 个了吗？到了就等下一圈；<br/>没到就从这条流的 QP 里换一个 QP 的 IO，交它的下一个单元
+    A->>SSD: 4. 交给 SSD 读 1 个单元（4KB）
+    SSD-->>A: 5. 读回一个 4KB 单元（重复 3–5，<br/>这个 IO 的 16 个单元要分 3 圈交完）
+    A->>D: 6. 每读回一个单元就推送一个 KV_DATA，不检查未确认的字节数
+    D->>N: 7. 转成 RDMA write，经交换机发给 NPU
+    N-->>D: 8. KV_ACK
+    D-->>A: 9. 确认转给 1815e，不用于控制发送
 ```
 
 ## 附录 A 设计依据：每一处改动当初为什么这样改
