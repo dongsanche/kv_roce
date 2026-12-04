@@ -173,7 +173,8 @@ TypeId UbController::GetTypeId()
                           MakeTimeChecker())
             .AddAttribute("KvFlowCycle",
                           "1815e egress by time (with UB_KV_INFLIGHT_CAP): length of one round in "
-                          "which every requester NPU may push KvInflightShareBps x cycle bytes. "
+                          "which every requester NPU may push KvInflightShareBps x cycle bytes, in whole "
+                          "read units and at least one unit. "
                           "A requester that used its share waits for the next round, which starts "
                           "early once every requester with data has used its share. 0 = off.",
                           TimeValue(Time(0)),
@@ -1762,8 +1763,12 @@ UbController::KvFlowSlotOpen(const KvPushTask& push, uint64_t bytes)
     {
         KvFlowCycleSync();
     }
-    const uint64_t budget =
+    // The share is counted in whole read units, at least one: a share smaller than a unit would
+    // let nobody push, so no round could ever start.
+    const uint64_t unitBytes = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+    uint64_t budget =
         static_cast<uint64_t>(m_kvInflightShareBps.GetBitRate() * 1e-9 * static_cast<double>(cycle) / 8.0);
+    budget = std::max<uint64_t>(1, budget / unitBytes) * unitBytes;
     auto used = m_kvFlowUsed.find(push.dstNode);
     if (used == m_kvFlowUsed.end() || used->second.first != m_kvFlowCycleNo)
     {

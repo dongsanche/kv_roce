@@ -634,7 +634,8 @@ def main(argv):
                         "credit then covers the SSD access time, raise --kv-inflight-margin")
     p.add_argument("--kv-flow-cycle", default="0",
                    help="time division of the 1815e egress (with --kv-inflight-cap): one round in "
-                        "which every requester NPU may push its share x cycle bytes, e.g. '8us'; "
+                        "which every requester NPU may push its share x cycle bytes in whole 4KB "
+                        "units (at least one), e.g. '8us'; "
                         "0 = off")
     p.add_argument("--kv-inflight-margin", default="24KB",
                    help="in-flight cap: bytes on the way to an NPU beyond share * round trip")
