@@ -884,6 +884,16 @@ UbApp::KvCcEnabled()
 }
 
 bool
+UbApp::KvNodeCreditEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_NODE_CREDIT", on) && on.Get();
+    }();
+    return enabled;
+}
+
+bool
 UbApp::KvIpqcnEnabled()
 {
     static const bool enabled = []() {
@@ -1262,7 +1272,7 @@ UbApp::HandleKvFrame(Ptr<Packet> frame,
             break;
         }
         KvRxTask& rx = it->second;
-        if (fecn && (KvCcEnabled() || KvIpqcnEnabled()) &&
+        if (fecn && (KvCcEnabled() || KvIpqcnEnabled() || KvNodeCreditEnabled()) &&
             Simulator::Now() - rx.lastCnpTime >= m_kvCnpInterval)
         {
             SendKvCnp(taskId);

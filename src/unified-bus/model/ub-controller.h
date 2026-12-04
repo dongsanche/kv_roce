@@ -62,6 +62,7 @@ public:
         uint32_t qpn{0};
         uint64_t wqeLength{0};
         uint32_t readsLeft{0}; // SSD read units of this IO still outstanding
+        uint32_t nextRead{0};  // KvSsdReadAheadUnits: the next unit to hand to the SSD
         uint32_t ioIndex{0};  // this IO's index in the request's batch
         uint32_t ioCount{1};  // IOs in the request's batch
         // SSD units of this IO that are back but not pushed yet, in read-completion order:
@@ -117,6 +118,10 @@ public:
     {
         int64_t total{-1};       // credit size (bytes); -1 = the configured default is not applied yet
         int64_t free{0};         // part of it no running IO holds
+        // Node credit on a node chain: the size the 1815e computed (base), and scheme 1's credit as
+        // an upper bound on it when both are on (-1 = none).
+        int64_t base{-1};
+        int64_t cap{-1};
         std::deque<KvReq> chain; // small IOs short of this credit; big IOs short of this or the global credit
     };
     // Node credit (KvNodeCredit): the 1825 only signals congestion, the 1815e sizes each
@@ -131,6 +136,12 @@ public:
         double alpha{1.0 / 256.0};     // CTP alpha EWMA: the cut deepens while CNPs keep coming
         uint64_t bytesSinceCut{0};     // bytes pushed since the last CNP (hyper increase past a threshold)
         Time rtt{0};                   // latest push-to-ack round trip
+        // In-flight cap: the unloaded round trip is the least of this and the previous
+        // KvRttBaseWindow.
+        Time rttWinStart{0};
+        Time rttWinMin{0};
+        Time rttPrevWinMin{0};
+        Time lastCut{0};               // time of the last rate cut
         EventId increaseEvent;
     };
     static bool KvCcEnabled();
@@ -141,6 +152,15 @@ public:
     // requester's largeioth. It takes the global credit; only without the node credit its node's too.
     bool KvIsBig(uint32_t requester, uint64_t length) const;
     uint64_t KvCurCredit(uint32_t requester) const;
+    // The requester's node credit: readcc_credit_base + curcredit, or with UB_KV_INFLIGHT_CAP
+    // the in-flight cap KvInflightShareBps * unloaded round trip + KvInflightMarginBytes.
+    uint64_t KvNodeCreditTotal(uint32_t requester) const;
+    static bool KvInflightCapEnabled();
+    void KvRttSample(uint32_t requester, Time rtt);
+    Time KvBaseRtt(const KvNodeCc& state) const;
+    DataRate m_kvInflightShareBps;      // in-flight cap: this 1815e's part of the NPU's port
+    uint64_t m_kvInflightMarginBytes{0}; // in-flight cap: queued bytes the cap allows on top
+    Time m_kvRttBaseWindow;              // in-flight cap: window of the unloaded round trip
     void KvResizeNode(uint32_t requester);
     void OnKvCongestion(uint32_t requester);
     void KvRateIncrease(uint32_t requester);
@@ -165,6 +185,9 @@ public:
     void KvQueueCheck();
     void KvScheduleCheck();
     void SubmitKvRead(uint64_t taskKey);
+    void KvSubmitReadUnit(uint64_t taskKey, uint32_t unitIndex);
+    bool KvSsdPaced() const;
+    void KvSsdPump();
     void OnKvReadUnit(uint64_t taskKey, uint32_t unitIndex);
     void OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes);
     void KvIoDone(uint64_t taskKey);
@@ -178,9 +201,19 @@ public:
     std::multimap<uint32_t, uint64_t> m_kvAckByTask; // taskId -> records of the request
     uint64_t m_kvAckNextId{0};                      // serial of the next KvAckRecord
     std::map<uint64_t, KvChain> m_kvChains; // requester node, or (requester, QPN) per QP
-    std::map<uint32_t, int64_t> m_kvNodeFree; // per-QP chains: requester node -> free bytes (created with KvChainCreditBytes)
+    // Per-QP chains: requester node -> free bytes and size of the node's pool (KvChainCreditBytes,
+    // or the node credit when KvNodeCredit is on: the pool is what the base scheme resizes).
+    std::map<uint32_t, int64_t> m_kvNodeFree;
+    std::map<uint32_t, int64_t> m_kvNodeTotal;
     std::deque<uint64_t> m_kvWaiting;         // per-QP chains: keys with queued IOs, each once, oldest first
-    std::set<uint64_t> m_kvStarved;           // KvChargePerUnit: pushes with a unit waiting for credit
+    // KvChargePerUnit: pushes with a unit waiting for credit. In task order, unless the in-flight
+    // cap is on: then a push that has pushed a unit goes to the back, so the credit that comes
+    // back goes to the next IO in line (the QPs take turns) instead of to the same IO.
+    std::deque<uint64_t> m_kvStarved;
+    std::set<uint64_t> m_kvStarvedIn;         // the keys in m_kvStarved, each once
+    bool m_kvUnitCharged{false};              // PumpKvPush: whether its last call took a unit's credit
+    bool m_kvPumpFront{false};                // PumpKvPush: called for the front of m_kvStarved
+    void KvStarve(uint64_t taskKey);
     std::deque<KvReq> m_kvBigQ;           // big IOs holding their node credit, waiting for the global credit
     int64_t m_kvBigTotal{-1};             // global big-IO credit size; -1 = the configured default is not applied yet
     int64_t m_kvBigFree{0};               // part of it no running big IO holds
@@ -190,6 +223,13 @@ public:
     uint64_t m_kvBigIoThresholdBytes{32 * 1024};
     uint64_t m_kvChainCreditBytes{2 * 1024 * 1024};
     uint64_t m_kvBigCreditBytes{8 * 1024 * 1024};
+    uint32_t m_kvSsdReadAheadUnits{0};
+    uint64_t m_kvSsdQueueBytes{0};
+    // KvSsdQueueBytes: IOs waiting for a place at the SSD, per requester; the requester after
+    // m_kvSsdCursor is served first.
+    std::map<uint32_t, std::deque<uint64_t>> m_kvSsdWait;
+    uint32_t m_kvSsdCursor{0};
+    uint64_t m_kvSsdInflight{0}; // bytes handed to the SSD or back, not pushed yet
     uint64_t m_kvSsdReadUnitBytes{4096};
     uint64_t m_kvEgressIoBurstBytes{2 * 1024 * 1024};
     bool m_kvEgressIoBurstApplied{false};
@@ -210,6 +250,7 @@ public:
     uint64_t m_kvNodeByteThreshold{10 * 1024 * 1024};
     double m_kvNodeAlphaGain{1.0 / 256.0};
     Time m_kvNodeRateTimer{MicroSeconds(55)};
+    Time m_kvNodeCnpPeriod{MicroSeconds(50)}; // least time between two cuts of one node's rate
 
     static TypeId GetTypeId();
 

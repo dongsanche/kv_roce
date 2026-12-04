@@ -172,6 +172,15 @@ global UB_PULL_MODE "{pull_mode}"
 global UB_KV_PUSH_MODE "{kv_push_mode}"
 global UB_KV_CC "{kv_cc}"
 global UB_KV_IPQCN "{kv_ipqcn}"
+global UB_KV_NODE_CREDIT "{kv_node_credit}"
+global UB_KV_INFLIGHT_CAP "{kv_inflight_cap}"
+default ns3::UbController::KvInflightShareBps "{kv_inflight_share}"
+default ns3::UbController::KvInflightMarginBytes "{kv_inflight_margin}"
+default ns3::UbDpu::KvWqeReserveBytes "{kv_wqe_reserve}"
+default ns3::UbController::KvSsdReadAheadUnits "{kv_read_ahead}"
+default ns3::UbController::KvSsdQueueBytes "{kv_ssd_queue}"
+default ns3::UbController::KvRttBaseWindow "{kv_rtt_base_window}"
+default ns3::UbController::KvNodeCnpPeriod "{kv_node_cnp_period}"
 default ns3::UbDpu::KvIpqcnCnpPeriod "{kv_ipqcn_cnp_period}"
 default ns3::UbDpu::KvIpqcnAlphaGain "{kv_ipqcn_alpha_gain}"
 default ns3::UbDpu::KvIpqcnLineRate "{kv_ipqcn_line_rate}"
@@ -181,6 +190,13 @@ default ns3::UbDpu::KvIpqcnRateAi "{kv_ipqcn_rate_ai}"
 default ns3::UbDpu::KvIpqcnRateHai "{kv_ipqcn_rate_hai}"
 default ns3::UbDpu::KvIpqcnTimer "{kv_ipqcn_timer}"
 default ns3::UbDpu::KvIpqcnBurstBytes "{kv_ipqcn_burst}"
+global UB_KV_FAST_DETECT "{kv_fast_detect}"
+default ns3::UbDpu::KvNpuShareBps "{kv_npu_share}"
+default ns3::UbDpu::KvRateWindow "{kv_rate_window}"
+default ns3::UbDpu::KvQueueTargetBytes "{kv_queue_target}"
+default ns3::UbDpu::KvRttBaseWindow "{kv_rtt_base_window}"
+default ns3::UbDpu::KvNpuSignalPeriod "{kv_npu_signal_period}"
+default ns3::UbDpu::KvNpuLineRate "{kv_npu_line_rate}"
 global UB_KV_PFC_BP "{kv_pfc_bp}"
 global UB_KV_ASU_QUEUE "{kv_asu_queue}"
 default ns3::UbDpu::PullMode "{pull_mode}"
@@ -588,6 +604,46 @@ def main(argv):
                    help="node credit: the 1825 only reports a QP's CNP to the 1815e, which keeps a "
                         "DCQCN rate per requester node and sizes the node's credit itself: "
                         "curcredit = rate * round trip * nand cycle / round trip / 2")
+    p.add_argument("--kv-inflight-cap", action="store_true",
+                   help="in-flight cap (turns on --kv-node-credit): the 1815e keeps at most "
+                        "share * round trip + margin bytes pushed to a requester NPU and not yet "
+                        "acknowledged, every IO per unit; no rate cut on congestion")
+    p.add_argument("--kv-inflight-share", default="50Gbps",
+                   help="in-flight cap: the part of an NPU's port one 1815e may fill "
+                        "(NPU rate / ASUs: 200Gbps / 4)")
+    p.add_argument("--kv-wqe-reserve", default="",
+                   help="in-flight cap: receive-buffer bytes the 1825 reserves per doorbelled WQE "
+                        "instead of its whole length (default: share * the 1815e's initial round "
+                        "trip 5us + margin, at least two units)")
+    p.add_argument("--kv-read-ahead", type=int, default=64,
+                   help="in-flight cap: SSD units of one IO read but not pushed yet at most")
+    p.add_argument("--kv-ssd-queue", default="24MB",
+                   help="in-flight cap: bytes of a 1815e's IOs handed to the SSD or back but not "
+                        "pushed yet at most; IOs go to the SSD round robin over requesters")
+    p.add_argument("--kv-inflight-margin", default="24KB",
+                   help="in-flight cap: bytes on the way to an NPU beyond share * round trip")
+    p.add_argument("--kv-fast-detect", action="store_true",
+                   help="1825 fast detection (with --kv-node-credit): the 1825 judges each requester "
+                        "NPU's path itself from its sending rate, the round trip of its acknowledged "
+                        "frames and the PFC pauses, and reports congestion to the 1815e before a CNP "
+                        "would arrive")
+    p.add_argument("--kv-npu-share", default="100Gbps",
+                   help="fast detection: the part of an NPU's port one 1825 may fill")
+    p.add_argument("--kv-rate-window", default="10us",
+                   help="fast detection: window the bytes sent to an NPU are counted over")
+    p.add_argument("--kv-queue-target", default="32KB",
+                   help="fast detection: excess round trip (as bytes at the NPU's rate) that "
+                        "counts as congestion")
+    p.add_argument("--kv-rtt-base-window", default="1ms",
+                   help="fast detection: window of the least (unloaded) round trip")
+    p.add_argument("--kv-npu-signal-period", default="5us",
+                   help="fast detection: least time between two congestion words of one NPU")
+    p.add_argument("--kv-npu-line-rate", default="200Gbps",
+                   help="fast detection: the NPU's port rate")
+    p.add_argument("--kv-node-cnp-period", default=None,
+                   help="node credit: least time between two rate cuts of one node; its QPs' "
+                        "congestion reports within that time count as one (0 = cut on every report; "
+                        "default 50us, 5us with --kv-fast-detect)")
     p.add_argument("--kv-node-alpha", type=float, default=1.0,
                    help="node credit: alpha, multiplier on curcredit")
     p.add_argument("--kv-node-beta", type=float, default=1.0,
@@ -650,6 +706,13 @@ def main(argv):
                         "per token, re-issued once the granted WQE's data fully crosses the "
                         "1825); 1815e-side CBFC credit is unbound (pull tokens bind)")
     args = p.parse_args(argv)
+    if args.kv_inflight_cap:
+        args.kv_node_credit = True  # the in-flight cap sizes the node credit
+        share_bps = parse_bw_gbps(args.kv_inflight_share) * 1e9
+        unit = parse_bytes("4KB")
+        wqe_reserve = max(2 * unit, int(share_bps * 5e-6 / 8) + parse_bytes(args.kv_inflight_margin))
+        if args.kv_wqe_reserve:
+            wqe_reserve = parse_bytes(args.kv_wqe_reserve)
 
     asu_port_count = args.union_count  # each ASU connects to every union
     kv = parse_bytes(args.kv_bytes)
@@ -889,7 +952,7 @@ def main(argv):
                                                   kv_reread_whole_tail="false" if args.kv_reread_holes else "true",
                                                   kv_max_retrans=args.kv_max_retrans,
                                                   kv_request_queue_cap=args.kv_request_queue_cap,
-                                                  kv_cc="true" if (args.kv_cc or args.kv_node_credit) else "false",
+                                                  kv_cc="true" if args.kv_cc else "false",
                                                   kv_ipqcn="true" if args.kv_ipqcn else "false",
                                                   kv_ipqcn_cnp_period=args.kv_ipqcn_cnp_period,
                                                   kv_ipqcn_alpha_gain=args.kv_ipqcn_alpha_gain,
@@ -900,6 +963,13 @@ def main(argv):
                                                   kv_ipqcn_rate_hai=args.kv_ipqcn_rate_hai,
                                                   kv_ipqcn_timer=args.kv_ipqcn_timer,
                                                   kv_ipqcn_burst=parse_bytes(args.kv_ipqcn_burst),
+                                                  kv_fast_detect="true" if args.kv_fast_detect else "false",
+                                                  kv_npu_share=args.kv_npu_share,
+                                                  kv_rate_window=args.kv_rate_window,
+                                                  kv_queue_target=parse_bytes(args.kv_queue_target),
+                                                  kv_rtt_base_window=args.kv_rtt_base_window,
+                                                  kv_npu_signal_period=args.kv_npu_signal_period,
+                                                  kv_npu_line_rate=args.kv_npu_line_rate,
                                                   kv_pfc_bp="true" if args.kv_pfc_bp else "false",
                                                   kv_asu_queue="true" if (args.kv_asu_queue or args.kv_cc) else "false",
                                                   kv_cnp_window=args.kv_cnp_window,
@@ -914,8 +984,19 @@ def main(argv):
                                                   kv_big_credit=parse_bytes(args.kv_big_credit),
                                                   kv_credit_grow=parse_bytes(args.kv_credit_grow),
                                                   kv_node_credit="true" if args.kv_node_credit else "false",
+                                                  kv_inflight_cap="true" if args.kv_inflight_cap else "false",
+                                                  kv_inflight_share=args.kv_inflight_share,
+                                                  kv_inflight_margin=parse_bytes(args.kv_inflight_margin),
+                                                  kv_wqe_reserve=(wqe_reserve if args.kv_inflight_cap
+                                                                  else 0),
+                                                  kv_read_ahead=(args.kv_read_ahead if args.kv_inflight_cap
+                                                                 else 0),
+                                                  kv_ssd_queue=(parse_bytes(args.kv_ssd_queue)
+                                                                if args.kv_inflight_cap else 0),
                                                   kv_node_alpha=args.kv_node_alpha,
                                                   kv_node_beta=args.kv_node_beta,
+                                                  kv_node_cnp_period=args.kv_node_cnp_period or
+                                                  ("5us" if args.kv_fast_detect else "50us"),
                                                   kv_cc_max_credit=parse_bytes(args.kv_cc_max_credit),
                                                   kv_cc_credit_base=parse_bytes(args.kv_cc_credit_base),
                                                   kv_nand_cycle=args.kv_nand_cycle,

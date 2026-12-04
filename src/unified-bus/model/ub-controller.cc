@@ -66,6 +66,24 @@ TypeId UbController::GetTypeId()
                            UintegerValue(4096),
                            MakeUintegerAccessor(&UbController::m_kvSsdReadUnitBytes),
                            MakeUintegerChecker<uint64_t>(512, 1 << 20))
+            .AddAttribute("KvSsdQueueBytes",
+                           "1815e request queue: with the in-flight cap, bytes of this 1815e's IOs "
+                           "handed to the SSD or back but not pushed yet are kept within this. The "
+                           "IOs wait per requester and are handed to the SSD round robin over the "
+                           "requesters, at most KvSsdReadAheadUnits units of an IO at a time (one "
+                           "unit leaves the 1815e's queue as one is pushed). 0: every IO's units are "
+                           "issued at its start, in arrival order.",
+                           UintegerValue(0),
+                           MakeUintegerAccessor(&UbController::m_kvSsdQueueBytes),
+                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvSsdReadAheadUnits",
+                           "1815e request queue: with the in-flight cap, the most SSD units of one "
+                           "IO read but not back yet; a unit is handed to the SSD as one comes back "
+                           "(as one is pushed, with KvSsdQueueBytes). 0: every unit is issued at "
+                           "the IO's start.",
+                           UintegerValue(0),
+                           MakeUintegerAccessor(&UbController::m_kvSsdReadAheadUnits),
+                           MakeUintegerChecker<uint32_t>())
             .AddAttribute("KvEgressIoBurstBytes",
                            "1815e request queue: DWRR quantum of each VL on the 1815e's ports, "
                            "bytes. One IO is served back to back before another VL gets the port "
@@ -105,6 +123,13 @@ TypeId UbController::GetTypeId()
                           DoubleValue(1.0),
                           MakeDoubleAccessor(&UbController::m_kvNodeBeta),
                           MakeDoubleChecker<double>(0.0))
+            .AddAttribute("KvNodeCnpPeriod",
+                          "1815e node credit: the least time between two rate cuts of one requester "
+                          "node. Its QPs each report congestion; the reports within that time count "
+                          "as one. Zero cuts on every report.",
+                          TimeValue(MicroSeconds(50)),
+                          MakeTimeAccessor(&UbController::m_kvNodeCnpPeriod),
+                          MakeTimeChecker())
             .AddAttribute("KvCcMaxCreditBytes",
                           "1815e node credit: read_ccmax_credit, the most curcredit may be.",
                           UintegerValue(4 * 1024 * 1024),
@@ -124,6 +149,27 @@ TypeId UbController::GetTypeId()
                           "1815e node credit: round trip assumed until the node's first acknowledged unit.",
                           TimeValue(MicroSeconds(5)),
                           MakeTimeAccessor(&UbController::m_kvNodeInitRtt),
+                          MakeTimeChecker())
+            .AddAttribute("KvInflightShareBps",
+                          "1815e in-flight cap (UB_KV_INFLIGHT_CAP): the part of the requester's "
+                          "port this 1815e may fill (a NPU's 200Gbps port, 4 ASUs: 50Gbps); times "
+                          "the unloaded round trip is the bytes it may have on the way to the "
+                          "requester.",
+                          DataRateValue(DataRate("50Gbps")),
+                          MakeDataRateAccessor(&UbController::m_kvInflightShareBps),
+                          MakeDataRateChecker())
+            .AddAttribute("KvInflightMarginBytes",
+                          "1815e in-flight cap: bytes on the way to the requester in excess of "
+                          "share * round trip. One switch ingress queue holds the capped flows of "
+                          "every 1815e and NPU, so their margins must stay below its PFC threshold.",
+                          UintegerValue(2 * 1024),
+                          MakeUintegerAccessor(&UbController::m_kvInflightMarginBytes),
+                          MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvRttBaseWindow",
+                          "1815e in-flight cap: length of the window whose least push-to-ack round "
+                          "trip is taken as the unloaded one (kept for two windows).",
+                          TimeValue(MilliSeconds(1)),
+                          MakeTimeAccessor(&UbController::m_kvRttBaseWindow),
                           MakeTimeChecker())
             .AddAttribute("KvNodeLineRate",
                           "1815e node credit: most a node's sending rate may grow back to.",
@@ -236,6 +282,11 @@ void
 UbController::DoDispose()
 {
     m_kvQueueEvent.Cancel();
+    for (auto& entry : m_kvNodeCc)
+    {
+        entry.second.increaseEvent.Cancel();
+    }
+    m_kvNodeCc.clear();
     m_kvChains.clear();
     m_kvBigQ.clear();
     m_kvBatchLeft.clear();
@@ -1105,7 +1156,7 @@ UbController::KvChainFree(uint64_t key)
     {
         // With the node credit the requester's chain starts at its own size, not KvChainCreditBytes.
         chain.total = static_cast<int64_t>(m_kvNodeCredit && m_kvChainGranularity == KV_CHAIN_NODE
-                                               ? m_kvCcCreditBaseBytes + KvCurCredit(static_cast<uint32_t>(key))
+                                               ? KvNodeCreditTotal(static_cast<uint32_t>(key))
                                                : m_kvChainCreditBytes);
         chain.free = chain.total;
     }
@@ -1121,7 +1172,11 @@ UbController::KvNodeFree(uint32_t requester)
         auto it = m_kvNodeFree.find(requester);
         if (it == m_kvNodeFree.end())
         {
-            it = m_kvNodeFree.emplace(requester, static_cast<int64_t>(m_kvChainCreditBytes)).first;
+            const int64_t start = static_cast<int64_t>(m_kvNodeCredit
+                                                           ? KvNodeCreditTotal(requester)
+                                                           : m_kvChainCreditBytes);
+            it = m_kvNodeFree.emplace(requester, start).first;
+            m_kvNodeTotal[requester] = start;
         }
         return it->second;
     }
@@ -1372,11 +1427,40 @@ UbController::KvPumpStarved()
     {
         return;
     }
-    const std::set<uint64_t> starved = m_kvStarved;
-    m_kvStarved.clear();
-    for (const uint64_t taskKey : starved)
+    if (!KvInflightCapEnabled())
     {
-        PumpKvPush(taskKey); // back into m_kvStarved if its unit's credit is still short
+        // No rotation: every waiting push is tried once, in task order, as before.
+        std::vector<uint64_t> starved(m_kvStarved.begin(), m_kvStarved.end());
+        std::sort(starved.begin(), starved.end());
+        m_kvStarved.clear();
+        m_kvStarvedIn.clear();
+        for (const uint64_t taskKey : starved)
+        {
+            PumpKvPush(taskKey); // back into m_kvStarved if its unit's credit is still short
+        }
+        return;
+    }
+    // Rotation, one round over the line, oldest first; it ends when a whole round took no credit.
+    for (size_t waiting = m_kvStarved.size(), failed = 0; !m_kvStarved.empty() && failed < waiting;)
+    {
+        const uint64_t taskKey = m_kvStarved.front();
+        m_kvStarved.pop_front();
+        m_kvStarvedIn.erase(taskKey);
+        m_kvUnitCharged = false;
+        m_kvPumpFront = true;
+        PumpKvPush(taskKey); // back into the line: its next unit waits for its turn
+        m_kvPumpFront = false;
+        failed = m_kvUnitCharged ? 0 : failed + 1;
+        waiting = m_kvStarved.size();
+    }
+}
+
+void
+UbController::KvStarve(uint64_t taskKey)
+{
+    if (m_kvStarvedIn.insert(taskKey).second)
+    {
+        m_kvStarved.push_back(taskKey);
     }
 }
 
@@ -1387,8 +1471,71 @@ UbController::KvPerUnit() const
 }
 
 bool
+UbController::KvInflightCapEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_INFLIGHT_CAP", on) && on.Get();
+    }();
+    return enabled;
+}
+
+Time
+UbController::KvBaseRtt(const KvNodeCc& state) const
+{
+    if (state.rttWinMin <= Time(0))
+    {
+        return m_kvNodeInitRtt; // no acknowledged unit yet
+    }
+    return state.rttPrevWinMin > Time(0) ? std::min(state.rttPrevWinMin, state.rttWinMin)
+                                         : state.rttWinMin;
+}
+
+void
+UbController::KvRttSample(uint32_t requester, Time rtt)
+{
+    KvNodeCc& state = m_kvNodeCc[requester];
+    const Time now = Simulator::Now();
+    if (state.rttWinMin <= Time(0) || now - state.rttWinStart > m_kvRttBaseWindow)
+    {
+        state.rttPrevWinMin = state.rttWinMin;
+        state.rttWinMin = rtt;
+        state.rttWinStart = now;
+        KvResizeNode(requester); // the previous window's least round trip has expired
+    }
+    else if (rtt < state.rttWinMin)
+    {
+        state.rttWinMin = rtt;
+        if (state.rttPrevWinMin <= Time(0) || rtt < state.rttPrevWinMin)
+        {
+            KvResizeNode(requester); // a new unloaded round trip: the cap follows it
+        }
+    }
+}
+
+uint64_t
+UbController::KvNodeCreditTotal(uint32_t requester) const
+{
+    if (!KvInflightCapEnabled())
+    {
+        return m_kvCcCreditBaseBytes + KvCurCredit(requester);
+    }
+    const auto it = m_kvNodeCc.find(requester);
+    const Time rtt = it != m_kvNodeCc.end() ? KvBaseRtt(it->second) : m_kvNodeInitRtt;
+    const double bytes =
+        static_cast<double>(m_kvInflightShareBps.GetBitRate()) * rtt.GetSeconds() / 8.0;
+    // Never below two units: a capped IO pushes its units one at a time.
+    return std::max<uint64_t>(static_cast<uint64_t>(bytes) + m_kvInflightMarginBytes,
+                              2 * m_kvSsdReadUnitBytes);
+}
+
+bool
 UbController::KvIsBig(uint32_t requester, uint64_t length) const
 {
+    if (KvInflightCapEnabled())
+    {
+        return false; // every IO takes the requester's in-flight cap, per unit
+    }
     if (!m_kvNodeCredit)
     {
         return length >= m_kvBigIoThresholdBytes;
@@ -1419,24 +1566,40 @@ void
 UbController::KvResizeNode(uint32_t requester)
 {
     // The node's credit is readcc_credit_base + curcredit; what running IOs hold stays charged.
-    const int64_t total = static_cast<int64_t>(m_kvCcCreditBaseBytes + KvCurCredit(requester));
+    const int64_t total = static_cast<int64_t>(KvNodeCreditTotal(requester));
+    if (m_kvChainGranularity == KV_CHAIN_QP)
+    {
+        // Per-QP chains (scheme 1 sizes each): the node's credit is the pool they share.
+        int64_t& pool = KvNodeFree(requester);
+        int64_t& poolTotal = m_kvNodeTotal[requester];
+        pool += total - poolTotal;
+        poolTotal = total;
+        KvDequeue();
+        return;
+    }
     KvChain& chain = m_kvChains[requester];
+    chain.base = total;
+    int64_t sized = total;
+    if (chain.cap >= 0)
+    {
+        sized = std::min(total, chain.cap); // scheme 1 bounds the node credit
+    }
     if (chain.total < 0)
     {
         chain.total = 0;
         chain.free = 0;
     }
-    chain.free += total - chain.total;
-    chain.total = total;
+    chain.free += sized - chain.total;
+    chain.total = sized;
     KvDequeue();
 }
 
 void
 UbController::OnKvCongestion(uint32_t requester)
 {
-    if (!m_kvNodeCredit)
+    if (!m_kvNodeCredit || KvInflightCapEnabled())
     {
-        return;
+        return; // the in-flight cap does not cut a rate: the cap is the whole control
     }
     // As the CTP cuts its rate on a CNP: rate *= 1 - alpha / 2, alpha moves toward 1, and the
     // increase timer runs on regardless of the CNPs.
@@ -1444,7 +1607,14 @@ UbController::OnKvCongestion(uint32_t requester)
     if (state.rateBps == 0)
     {
         state.rateBps = m_kvNodeInitialRate.GetBitRate();
+        state.lastCut = Simulator::Now() - m_kvNodeCnpPeriod;
     }
+    // The node's QPs each report: within one period the reports count as one congestion.
+    if (m_kvNodeCnpPeriod.IsPositive() && Simulator::Now() - state.lastCut < m_kvNodeCnpPeriod)
+    {
+        return;
+    }
+    state.lastCut = Simulator::Now();
     state.bytesSinceCut = 0;
     const double cutFactor = 1.0 - state.alpha / 2.0;
     state.rateBps =
@@ -1580,8 +1750,16 @@ UbController::OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes)
                     const auto t = push->second.unitTimes.find(static_cast<uint32_t>(from));
                     if (t != push->second.unitTimes.end())
                     {
-                        m_kvNodeCc[record->second.client].rtt = Simulator::Now() - t->second;
+                        // Take the sample out first: the round-trip update resizes the credit and
+                        // pumps the waiting IOs, which may finish and free this very IO.
+                        const Time pushed = t->second;
                         push->second.unitTimes.erase(t);
+                        const Time rtt = Simulator::Now() - pushed;
+                        if (KvInflightCapEnabled())
+                        {
+                            KvRttSample(record->second.client, rtt);
+                        }
+                        m_kvNodeCc[record->second.client].rtt = rtt;
                     }
                 }
             }
@@ -1631,8 +1809,18 @@ UbController::OnKvCredit(uint32_t requester, uint32_t qpn, uint64_t total)
         const uint64_t key = KvChainKey(requester, qpn);
         KvChainFree(key); // applies the configured size on first use
         KvChain& chain = m_kvChains[key];
-        chain.free += size - chain.total;
-        chain.total = size;
+        int64_t sized = size;
+        if (m_kvNodeCredit && m_kvChainGranularity == KV_CHAIN_NODE)
+        {
+            // Both schemes on one chain: the node credit is the size, scheme 1 only bounds it.
+            chain.cap = size;
+            if (chain.base >= 0)
+            {
+                sized = std::min(size, chain.base);
+            }
+        }
+        chain.free += sized - chain.total;
+        chain.total = sized;
     }
     KvDequeue();
 }
@@ -1676,14 +1864,108 @@ UbController::SubmitKvRead(uint64_t taskKey)
     uint64_t left = it->second.remaining;
     it->second.readsLeft = static_cast<uint32_t>((left + unit - 1) / unit);
     it->second.unitsTotal = it->second.readsLeft;
-    uint32_t unitIndex = 0;
-    while (left > 0)
+    if (KvSsdPaced())
     {
-        const uint64_t bytes = std::min(left, unit);
-        left -= bytes;
-        ssd->SubmitRead(static_cast<uint32_t>((taskKey >> 8) * 64 + (taskKey & 0xFF)), bytes,
-                        MakeCallback(&UbController::OnKvReadUnit, this, taskKey, unitIndex), true);
-        ++unitIndex;
+        // The IO waits for its share of the queue; KvSsdPump hands out its units.
+        it->second.readsLeft = 0;
+        it->second.nextRead = 0;
+        m_kvSsdWait[it->second.dstNode].push_back(taskKey);
+        KvSsdPump();
+        return;
+    }
+    // Read ahead a bounded number of units (all of them when KvSsdReadAheadUnits is 0): the
+    // rest is handed to the SSD as units come back, so the IO's units do not pile up there.
+    const uint32_t ahead = KvInflightCapEnabled() ? m_kvSsdReadAheadUnits : 0;
+    const uint32_t first = ahead > 0 ? std::min<uint32_t>(ahead, it->second.unitsTotal)
+                                     : it->second.unitsTotal;
+    it->second.readsLeft = first;
+    it->second.nextRead = first;
+    for (uint32_t unitIndex = 0; unitIndex < first; ++unitIndex)
+    {
+        KvSubmitReadUnit(taskKey, unitIndex);
+    }
+}
+
+void
+UbController::KvSubmitReadUnit(uint64_t taskKey, uint32_t unitIndex)
+{
+    const auto it = m_kvPushTasks.find(taskKey);
+    Ptr<UbSsd> ssd = GetUbSsd();
+    if (it == m_kvPushTasks.end() || ssd == nullptr)
+    {
+        return;
+    }
+    const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+    const uint64_t from = static_cast<uint64_t>(unitIndex) * unit;
+    ssd->SubmitRead(static_cast<uint32_t>((taskKey >> 8) * 64 + (taskKey & 0xFF)),
+                    std::min(unit, it->second.remaining - from),
+                    MakeCallback(&UbController::OnKvReadUnit, this, taskKey, unitIndex),
+                    true);
+}
+
+bool
+UbController::KvSsdPaced() const
+{
+    return KvInflightCapEnabled() && m_kvSsdQueueBytes > 0 && m_kvSsdReadAheadUnits > 0;
+}
+
+void
+UbController::KvSsdPump()
+{
+    const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+    const uint32_t ahead = m_kvSsdReadAheadUnits;
+    bool progress = true;
+    while (progress && !m_kvSsdWait.empty() && m_kvSsdInflight + unit <= m_kvSsdQueueBytes)
+    {
+        progress = false;
+        // One turn per requester, round robin from the one served last: a requester's backlog
+        // never holds up the others' first units.
+        auto it = m_kvSsdWait.upper_bound(m_kvSsdCursor);
+        for (size_t turns = m_kvSsdWait.size(); turns > 0 && !m_kvSsdWait.empty(); --turns)
+        {
+            if (it == m_kvSsdWait.end())
+            {
+                it = m_kvSsdWait.begin();
+            }
+            std::deque<uint64_t>& line = it->second;
+            // Heads that are gone or fully handed to the SSD leave the line.
+            while (!line.empty())
+            {
+                const auto head = m_kvPushTasks.find(line.front());
+                if (head == m_kvPushTasks.end() || head->second.nextRead >= head->second.unitsTotal)
+                {
+                    line.pop_front();
+                }
+                else
+                {
+                    break;
+                }
+            }
+            if (line.empty())
+            {
+                it = m_kvSsdWait.erase(it);
+                continue;
+            }
+            const uint64_t taskKey = line.front();
+            KvPushTask& push = m_kvPushTasks[taskKey];
+            if (push.readsLeft + push.ready.size() < ahead)
+            {
+                KvSubmitReadUnit(taskKey, push.nextRead++);
+                ++push.readsLeft;
+                m_kvSsdInflight +=
+                    std::min(unit, push.remaining - static_cast<uint64_t>(push.nextRead - 1) * unit);
+                m_kvSsdCursor = it->first;
+                progress = true;
+            }
+            // Its read-ahead is out: behind the requester's other IOs.
+            line.push_back(taskKey);
+            line.pop_front();
+            if (m_kvSsdInflight + unit > m_kvSsdQueueBytes)
+            {
+                break;
+            }
+            ++it;
+        }
     }
 }
 
@@ -1702,6 +1984,12 @@ UbController::OnKvReadUnit(uint64_t taskKey, uint32_t unitIndex)
     const uint64_t from = std::min(static_cast<uint64_t>(unitIndex) * unit, push.remaining);
     push.ready.emplace_back(from, std::min(unit, push.remaining - from));
     --push.readsLeft;
+    if (!KvSsdPaced() && push.nextRead < push.unitsTotal)
+    {
+        // Bounded read ahead: the unit that came back frees a place for the next one.
+        ++push.readsLeft;
+        KvSubmitReadUnit(taskKey, push.nextRead++);
+    }
     PumpKvPush(taskKey);
 }
 
@@ -1808,14 +2096,24 @@ UbController::PumpKvPush(uint64_t taskKey)
     while (!push.ready.empty())
     {
         auto& [from, left] = push.ready.front();
+        const uint64_t unitBytes = left;
         // Per-unit charging: the unit takes its credit once, when it first reaches the head.
         if (KvPerUnit() && !push.unitCharged)
         {
-            if (!KvChargeUnit(push, left))
+            // In-flight cap: a unit that comes back from the SSD while other IOs wait for the
+            // cap goes behind them instead of taking the credit they wait for.
+            if (KvInflightCapEnabled() && !m_kvPumpFront && !m_kvStarved.empty() &&
+                m_kvStarved.front() != taskKey)
             {
-                m_kvStarved.insert(taskKey); // pumped again when credit comes back
+                KvStarve(taskKey);
                 return;
             }
+            if (!KvChargeUnit(push, left))
+            {
+                KvStarve(taskKey); // pumped again when credit comes back
+                return;
+            }
+            m_kvUnitCharged = true;
             push.unitCharged = true;
             if (m_kvNodeCredit)
             {
@@ -1862,6 +2160,22 @@ UbController::PumpKvPush(uint64_t taskKey)
         push.ready.pop_front();
         push.unitCharged = false;
         ++push.unitsPushed;
+        if (KvSsdPaced())
+        {
+            // The unit left the 1815e: its place goes to the next IO waiting for the SSD.
+            m_kvSsdInflight = m_kvSsdInflight > unitBytes ? m_kvSsdInflight - unitBytes : 0;
+            if (!m_kvSsdWait.empty())
+            {
+                KvSsdPump();
+            }
+        }
+        if (KvInflightCapEnabled() && !push.ready.empty())
+        {
+            // This IO's next unit goes to the back of the line: the credit that comes back goes
+            // to the next IO in line, and this one is pumped again when its turn is back.
+            KvStarve(taskKey);
+            return;
+        }
     }
     if (push.readsLeft == 0 && push.unitsPushed >= push.unitsTotal)
     {

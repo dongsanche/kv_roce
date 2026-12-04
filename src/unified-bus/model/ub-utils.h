@@ -639,6 +639,32 @@ private:
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
 
+    ns3::GlobalValue g_kv_node_credit =
+        ns3::GlobalValue("UB_KV_NODE_CREDIT",
+                         "KV-push node credit (base scheme): the 1825 only reports a requester QP's "
+                         "CNP to the 1815e, which keeps a sending rate per requester node and sizes "
+                         "the node's credit itself.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
+    ns3::GlobalValue g_kv_inflight_cap =
+        ns3::GlobalValue("UB_KV_INFLIGHT_CAP",
+                         "KV-push in-flight cap (with UB_KV_NODE_CREDIT): the 1815e bounds the bytes "
+                         "it has pushed to a requester NPU and that are not acknowledged yet by "
+                         "KvInflightShareBps * round trip + KvInflightMarginBytes, every IO per unit. "
+                         "No rate is cut on congestion: the bound itself keeps the switch queue "
+                         "below the PFC threshold.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
+    ns3::GlobalValue g_kv_fast_detect =
+        ns3::GlobalValue("UB_KV_FAST_DETECT",
+                         "KV-push fast congestion detection on the 1825: per destination NPU the 1825 "
+                         "watches its sending rate, the round trip of its acknowledged frames and the "
+                         "PFC pauses, and tells the 1815e (node credit) before a CNP would arrive.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
     ns3::GlobalValue g_kv_ipqcn =
         ns3::GlobalValue("UB_KV_IPQCN",
                          "KV-push RoCE IPQCN: the 1825 paces its RoCE egress per destination NPU "

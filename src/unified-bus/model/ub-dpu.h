@@ -176,6 +176,15 @@ class UbDpu : public UbSwitch
         uint32_t lastServedQpn{0};
         uint64_t reservedBytes{0};
     };
+    // KvWqeReserveBytes: what a flow (one 1815e pushing to one requester) still holds of the
+    // receive buffer. The 1815e's in-flight cap bounds the flow, whatever its WQEs.
+    struct KvFlowHold
+    {
+        uint64_t held{0};   // reserved: min(KvWqeReserveBytes, the flow's bytes not forwarded yet)
+        uint64_t left{0};   // bytes of the flow's doorbelled WQEs not forwarded to the RoCE side yet
+        uint8_t vl{0};
+    };
+    std::map<std::pair<uint32_t, uint32_t>, KvFlowHold> m_kvFlowHold; // (requester, ASU)
     std::map<uint8_t, KvVlState> m_kvVl;
     // RoCE egress lanes: (RoCE port, egress VL) -> doorbelled data that arrived, in push order.
     // The egress VL is the request's VL, or with KvEgressVlCount > 1 it is picked per QP (every
@@ -226,6 +235,7 @@ class UbDpu : public UbSwitch
     bool HandleKvCcFrame(Ptr<Packet> packet, uint32_t outPort);
     static bool KvCcEnabled();
     static bool KvPfcBpEnabled();
+    void KvWqeRelease(uint64_t bytes, uint8_t vl);
     static bool KvAsuQueueEnabled();
     // RDMA-write hardware ack: the requester's NIC acknowledged one KV_DATA frame (KV_ACK from
     // the NPU). The 1825 acks the 1815e that pushed it with the same frame, and the 1815e frees
@@ -309,6 +319,7 @@ class UbDpu : public UbSwitch
     bool m_pullMode{false};
     uint64_t m_pullWindowBytes{1024 * 1024};
     uint64_t m_kvRxBuffersBytes{16 * 1024 * 1024};
+    uint64_t m_kvWqeReserveBytes{0};
     uint32_t m_pullRequestQueueCap{4096};
     bool m_rpPushEnabled{false};
     bool m_rpPfcFeedbackEnabled{true};
@@ -362,6 +373,45 @@ class UbDpu : public UbSwitch
     uint64_t m_kvIpqcnByteThreshold{10 * 1024 * 1024};
     uint32_t m_kvIpqcnFastRecovery{5};
     uint64_t m_kvIpqcnBurstBytes{8 * 1024};
+    // Fast detection (UB_KV_FAST_DETECT), used with the node credit: the 1825 judges the path to
+    // each requester NPU itself, because the NPU's CNPs come tens of microseconds after the
+    // switch queue starts to grow (the switch marks at most Pmax of the frames). Per NPU:
+    //   rate:   bytes sent in the last KvRateWindow (8 slices); above KvNpuShareBps while the
+    //           round trip grows is a sign that the NPU's port is about to queue.
+    //   rtt:    every data frame is acknowledged; round trip = ack time - send time, minus the
+    //           least round trip seen in this or the previous KvRttBaseWindow. The excess is the
+    //           queueing on the way to the NPU: excess * KvNpuLineRate / 8 > KvQueueTargetBytes
+    //           is a sign of congestion.
+    //   pause:  a PFC pause of an egress VL is reported for every NPU with frames waiting on it.
+    // A sign sends the 1815e the node credit's congestion word, at most one per
+    // KvNpuSignalPeriod per NPU; the 1815e cuts the node's rate as on a CNP.
+    struct KvFastState
+    {
+        std::array<uint64_t, KV_WINDOW_SLICES> window{}; // bytes sent to the NPU, KvRateWindow
+        Time windowStart{0};
+        std::deque<int64_t> sentAt; // send time (ns) of the frames on their way to the NPU
+        int64_t baseNs{0};          // least round trip of the current KvRttBaseWindow
+        int64_t prevBaseNs{0};      // ... and of the previous one
+        int64_t baseStart{0};
+        bool baseKnown{false};
+        double smoothNs{0};         // smoothed excess round trip (ns)
+        double prevSmoothNs{0};     // its value before the latest acknowledged frame
+        uint8_t ubVl{0};            // VL of the latest data frame: the word to the 1815e uses it
+        Time lastSignal{0};
+    };
+    std::map<uint32_t, KvFastState> m_kvFast; // requester NPU -> what the 1825 sees on its way
+    static bool KvFastEnabled();
+    void KvFastOnSent(uint32_t npu, uint32_t bytes, uint8_t ubVl);
+    void KvFastOnAck(uint32_t npu);
+    void KvFastOnPause(uint32_t portId, uint8_t vl);
+    void KvFastSignal(uint32_t npu, uint8_t ubVl);
+    void SendKvNodeSignal(uint32_t npu, uint8_t ubVl);
+    DataRate m_kvNpuShareBps{"100Gbps"};
+    Time m_kvRateWindow{MicroSeconds(10)};
+    uint64_t m_kvQueueTargetBytes{32 * 1024};
+    Time m_kvRttBaseWindow{MilliSeconds(1)};
+    Time m_kvNpuSignalPeriod{MicroSeconds(5)};
+    DataRate m_kvNpuLineRate{"200Gbps"};
     bool m_kvCnpSignalOnly{false};   // a CNP is only reported to the 1815e, no credit is computed here
     // KvCnpSignalOnly: tell the 1815e that the requester's QP met congestion (a KV_CREDIT frame
     // without a credit); at most one such word per requester node waits for the UB egress.

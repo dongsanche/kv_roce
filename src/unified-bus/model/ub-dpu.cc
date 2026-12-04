@@ -92,6 +92,15 @@ UbDpu::GetTypeId()
                           UintegerValue(16 * 1024 * 1024),
                           MakeUintegerAccessor(&UbDpu::m_kvRxBuffersBytes),
                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvWqeReserveBytes",
+                          "KV-push: with the 1815e in-flight cap on, each flow (one 1815e pushing "
+                          "to one requester) reserves at most this much of the receive buffer, "
+                          "whatever the number and length of its WQEs (the 1815e has at most its "
+                          "cap of the flow on the way); the hold shrinks as the flow's data is "
+                          "forwarded. 0: every WQE reserves its whole length.",
+                          UintegerValue(0),
+                          MakeUintegerAccessor(&UbDpu::m_kvWqeReserveBytes),
+                          MakeUintegerChecker<uint64_t>())
             .AddAttribute("KvEgressVlCount",
                           "1825 RoCE egress: number of egress VLs the data is spread over (see "
                           "KvEgressVlMode). 1 = the request's own VL, as before.",
@@ -188,6 +197,41 @@ UbDpu::GetTypeId()
                           UintegerValue(8 * 1024),
                           MakeUintegerAccessor(&UbDpu::m_kvIpqcnBurstBytes),
                           MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvNpuShareBps",
+                          "1825 fast detection (UB_KV_FAST_DETECT): the part of the NPU's port this "
+                          "1825 may fill; sending more than it is the first sign of congestion.",
+                          DataRateValue(DataRate("100Gbps")),
+                          MakeDataRateAccessor(&UbDpu::m_kvNpuShareBps),
+                          MakeDataRateChecker())
+            .AddAttribute("KvRateWindow",
+                          "1825 fast detection: the window the bytes sent to an NPU are counted over.",
+                          TimeValue(MicroSeconds(10)),
+                          MakeTimeAccessor(&UbDpu::m_kvRateWindow),
+                          MakeTimeChecker())
+            .AddAttribute("KvQueueTargetBytes",
+                          "1825 fast detection: the excess round trip to an NPU, as bytes at "
+                          "KvNpuLineRate, from which the 1825 reports the NPU congested.",
+                          UintegerValue(32 * 1024),
+                          MakeUintegerAccessor(&UbDpu::m_kvQueueTargetBytes),
+                          MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvRttBaseWindow",
+                          "1825 fast detection: length of the window whose least round trip is the "
+                          "unloaded one (kept for two windows).",
+                          TimeValue(MilliSeconds(1)),
+                          MakeTimeAccessor(&UbDpu::m_kvRttBaseWindow),
+                          MakeTimeChecker())
+            .AddAttribute("KvNpuSignalPeriod",
+                          "1825 fast detection: the least time between two congestion words of one "
+                          "NPU, whatever raised them.",
+                          TimeValue(MicroSeconds(5)),
+                          MakeTimeAccessor(&UbDpu::m_kvNpuSignalPeriod),
+                          MakeTimeChecker())
+            .AddAttribute("KvNpuLineRate",
+                          "1825 fast detection: the NPU's port rate, to turn an excess round trip "
+                          "into queued bytes.",
+                          DataRateValue(DataRate("200Gbps")),
+                          MakeDataRateAccessor(&UbDpu::m_kvNpuLineRate),
+                          MakeDataRateChecker())
             .AddAttribute("KvCnpSignalOnly",
                           "KV push: on a CNP the 1825 only tells the 1815e that the requester's QP "
                           "met congestion; it computes no credit (the 1815e sizes its node credit "
@@ -712,6 +756,10 @@ UbDpu::OnPfcPause(uint32_t portId, uint8_t vl)
         m_kvSinkLastPause[vl] = Simulator::Now();
     }
     KvPressOnPfcPause(portId, vl);
+    if (KvFastEnabled())
+    {
+        KvFastOnPause(portId, vl);
+    }
     if (m_ccRole != CcRole::RP || !m_rpPfcFeedbackEnabled)
     {
         return;
@@ -1071,6 +1119,12 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
             }
             if (m_kvCnpSignalOnly)
             {
+                // Node credit (base scheme). With scheme 1 on as well the QP's credit is still
+                // sized from its recent window; the node's rate is cut on the signal.
+                if (KvCcEnabled())
+                {
+                    HandleKvCcFrame(packet, outPort);
+                }
                 SendKvCnpSignal(packet, outPort);
                 return true;
             }
@@ -1138,6 +1192,8 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
             PendingPacket entry{packet, outPort, kvHeader.GetTaskId(), inPort};
             entry.srcNode = scna;
             entry.kvBytes = kvHeader.GetLength();
+            entry.kvLength =
+                kvHeader.GetOpcode() == static_cast<uint8_t>(KvOpcode::KV_DATA) ? entry.kvBytes : 0;
             entry.kvNpu = dcna;
             entry.kvQpn = kvHeader.GetQpn();
             entry.kvUbVl = vl;
@@ -1410,6 +1466,13 @@ UbDpu::KvCcEnabled()
     return enabled;
 }
 
+void
+UbDpu::KvWqeRelease(uint64_t bytes, uint8_t vl)
+{
+    uint64_t& reserved = m_kvVl[vl].reservedBytes;
+    reserved = reserved > bytes ? reserved - bytes : 0;
+}
+
 bool
 UbDpu::KvPfcBpEnabled()
 {
@@ -1484,10 +1547,131 @@ UbDpu::SendKvCnpSignal(Ptr<Packet> cnp, uint32_t outPort)
         return; // not one of this gateway's QPs
     }
     // One waiting word per requester node: CNPs of its QPs that arrive while it waits count once.
-    KvCreditPending& pending = m_kvCreditPending[KvQpKey(asu->second.first, requester)];
+    // The key keeps apart scheme 1's credit word of the same node (KvCreditPerQp off).
+    constexpr uint64_t SIGNAL_WORD = 1ULL << 63;
+    KvCreditPending& pending =
+        m_kvCreditPending[KvQpKey(asu->second.first, requester) | SIGNAL_WORD];
     pending = KvCreditPending{asu->second.second, kvHeader.GetVl(), asu->second.first, requester, qpn, 0,
                               false};
     FlushKvCredits();
+}
+
+void
+UbDpu::SendKvNodeSignal(uint32_t npu, uint8_t ubVl)
+{
+    // The node credit's congestion word for a requester, raised by the 1825 itself: the 1815e
+    // that serves the NPU is the one of any of its QPs.
+    const auto asu = m_kvQpAsu.lower_bound(KvQpKey(npu, 0));
+    if (asu == m_kvQpAsu.end() || static_cast<uint32_t>(asu->first >> 32) != npu)
+    {
+        return; // not one of this gateway's requesters
+    }
+    constexpr uint64_t SIGNAL_WORD = 1ULL << 63;
+    KvCreditPending& pending =
+        m_kvCreditPending[KvQpKey(asu->second.first, npu) | SIGNAL_WORD];
+    pending = KvCreditPending{asu->second.second, ubVl, asu->second.first, npu,
+                              static_cast<uint32_t>(asu->first), 0, false};
+    FlushKvCredits();
+}
+
+bool
+UbDpu::KvFastEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_FAST_DETECT", on) && on.Get();
+    }();
+    return enabled;
+}
+
+void
+UbDpu::KvFastSignal(uint32_t npu, uint8_t ubVl)
+{
+    if (ubVl == 0)
+    {
+        return; // the word travels as data on the VL of the frames it is about
+    }
+    KvFastState& state = m_kvFast[npu];
+    const Time now = Simulator::Now();
+    if (state.lastSignal.IsStrictlyPositive() && now - state.lastSignal < m_kvNpuSignalPeriod)
+    {
+        return;
+    }
+    state.lastSignal = now;
+    SendKvNodeSignal(npu, ubVl);
+}
+
+void
+UbDpu::KvFastOnSent(uint32_t npu, uint32_t bytes, uint8_t ubVl)
+{
+    KvFastState& state = m_kvFast[npu];
+    const Time now = Simulator::Now();
+    state.ubVl = ubVl;
+    state.sentAt.push_back(now.GetNanoSeconds());
+    KvWindowAdd(state.window, state.windowStart, bytes, m_kvRateWindow);
+    // Above the NPU's share while its round trip grows: the port is filling.
+    const uint64_t sent = KvWindowSum(state.window, state.windowStart, m_kvRateWindow);
+    const double rateBps = static_cast<double>(sent) / m_kvRateWindow.GetSeconds() * 8.0;
+    if (rateBps > static_cast<double>(m_kvNpuShareBps.GetBitRate()) && state.smoothNs > 0.0 &&
+        state.smoothNs > state.prevSmoothNs)
+    {
+        KvFastSignal(npu, ubVl);
+    }
+}
+
+void
+UbDpu::KvFastOnAck(uint32_t npu)
+{
+    const auto it = m_kvFast.find(npu);
+    if (it == m_kvFast.end() || it->second.sentAt.empty())
+    {
+        return; // not one of this gateway's frames
+    }
+    KvFastState& state = it->second;
+    // Frames of one NPU leave over the gateway's ports in order of their send times; the acks
+    // may swap two frames that took different ports, which errs by less than a frame time.
+    const int64_t now = Simulator::Now().GetNanoSeconds();
+    const int64_t delay = now - state.sentAt.front();
+    state.sentAt.pop_front();
+    if (!state.baseKnown || now - state.baseStart > m_kvRttBaseWindow.GetNanoSeconds())
+    {
+        state.prevBaseNs = state.baseNs;
+        state.baseNs = delay;
+        state.baseStart = now;
+        state.baseKnown = true;
+    }
+    else
+    {
+        state.baseNs = std::min(state.baseNs, delay);
+    }
+    const int64_t base = state.prevBaseNs > 0 ? std::min(state.prevBaseNs, state.baseNs) : state.baseNs;
+    const double excessNs = static_cast<double>(std::max<int64_t>(0, delay - base));
+    state.prevSmoothNs = state.smoothNs;
+    state.smoothNs += (excessNs - state.smoothNs) / 8.0;
+    // The excess round trip is the queue on the way to the NPU.
+    const double queuedBytes = excessNs * 1e-9 * static_cast<double>(m_kvNpuLineRate.GetBitRate()) / 8.0;
+    if (queuedBytes > static_cast<double>(m_kvQueueTargetBytes))
+    {
+        KvFastSignal(npu, state.ubVl);
+    }
+}
+
+void
+UbDpu::KvFastOnPause(uint32_t portId, uint8_t vl)
+{
+    // The switch paused this egress VL: every NPU with frames waiting on it fills that port.
+    std::map<uint32_t, uint8_t> requesters;
+    for (const auto& frame : m_kvLanes[{portId, vl}])
+    {
+        if (frame.kvBytes > 0)
+        {
+            requesters.emplace(frame.kvNpu, frame.kvUbVl); // the first frame's VL
+        }
+    }
+    for (const auto& requester : requesters)
+    {
+        KvFastSignal(requester.first, requester.second);
+    }
 }
 
 bool
@@ -1613,6 +1797,10 @@ UbDpu::HandleKvAck(Ptr<Packet> packet, uint32_t outPort)
             qp.creditChanged = false;
         }
     }
+    if (KvFastEnabled())
+    {
+        KvFastOnAck(requester); // one hardware ack per data frame: the frame's round trip
+    }
     m_kvAckPending.push_back(KvAckPending{asu->second.second,
                                           kvHeader.GetVl(),
                                           asu->second.first,
@@ -1717,9 +1905,22 @@ UbDpu::TryKvDoorbell(uint8_t vl)
             {
                 const PendingPacket front = fifo.front();
                 const uint64_t length = front.kvLength;
+                // What the doorbell adds to the receive-buffer reservation: the WQE's whole
+                // length, or with KvWqeReserveBytes what its flow's hold still lacks.
+                const auto flowHold =
+                    m_kvWqeReserveBytes > 0 ? m_kvFlowHold.find({front.kvNpu, front.kvAsu})
+                                            : m_kvFlowHold.end();
+                uint64_t reserve = length;
+                if (m_kvWqeReserveBytes > 0)
+                {
+                    const uint64_t left =
+                        length + (flowHold != m_kvFlowHold.end() ? flowHold->second.left : 0);
+                    const uint64_t held = flowHold != m_kvFlowHold.end() ? flowHold->second.held : 0;
+                    reserve = std::min(m_kvWqeReserveBytes, left) - held;
+                }
                 // PFC-paused lane (the requester's egress VL): no doorbell until resume
                 bool held = bp && IsRoceVlPaused(front.kvRocePort, KvEgressVl(front.kvNpu, front.kvQpn, vl));
-                if (!held && st.reservedBytes + length > m_kvRxBuffersBytes)
+                if (!held && st.reservedBytes + reserve > m_kvRxBuffersBytes)
                 {
                     // would overflow the receive buffer: wait for the RoCE side to drain
                     held = true;
@@ -1731,7 +1932,15 @@ UbDpu::TryKvDoorbell(uint8_t vl)
                         outDev->EnqueueToEgress(std::make_tuple(front.inPortId, vl, front.packet)))
                     {
                         outDev->TriggerTransmit();
-                        st.reservedBytes += length;
+                        st.reservedBytes += reserve;
+                        if (m_kvWqeReserveBytes > 0)
+                        {
+                            // The flow's WQE adds to what the flow may still have on the way.
+                            KvFlowHold& hold = m_kvFlowHold[{front.kvNpu, front.kvAsu}];
+                            hold.vl = static_cast<uint8_t>(vl);
+                            hold.left += length;
+                            hold.held = std::min(m_kvWqeReserveBytes, hold.left);
+                        }
                         if (cc)
                         {
                             // Scheme 1: which 1815e serves the QP and how long its current WQE is
@@ -1836,6 +2045,10 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
         KvIpqcnTakeToken(front.kvNpu, sent);
         KvIpqcnOnSent(front.kvNpu, sent);
     }
+    if (KvFastEnabled() && front.kvBytes > 0)
+    {
+        KvFastOnSent(front.kvNpu, static_cast<uint32_t>(front.kvBytes), front.kvUbVl);
+    }
     if (KvCcEnabled() && front.kvBytes > 0)
     {
         // Scheme 1: the QP's recent forwarded bytes size its credit at the next CNP; the new
@@ -1859,9 +2072,33 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
     }
     // Forwarded to the RoCE wire: release the reservation (a WQE forwards exactly its
     // own length over its lifetime, so the DONE marker only saturates the accounting).
-    const uint64_t size = front.packet->GetSize();
-    uint64_t& reserved = m_kvVl[front.kvUbVl].reservedBytes;
-    reserved = reserved > size ? reserved - size : 0;
+    if (m_kvWqeReserveBytes > 0)
+    {
+        // A flow's hold follows what the flow can still have on the way; its completion
+        // marker carries no data and changes nothing.
+        if (front.kvLength > 0)
+        {
+            const auto hold = m_kvFlowHold.find({front.kvNpu, front.srcNode});
+            if (hold != m_kvFlowHold.end())
+            {
+                KvFlowHold& w = hold->second;
+                w.left = w.left > front.kvBytes ? w.left - front.kvBytes : 0;
+                const uint64_t want = std::min(m_kvWqeReserveBytes, w.left);
+                KvWqeRelease(w.held - want, w.vl);
+                w.held = want;
+                if (w.left == 0)
+                {
+                    m_kvFlowHold.erase(hold);
+                }
+            }
+        }
+    }
+    else
+    {
+        const uint64_t size = front.packet->GetSize();
+        uint64_t& reserved = m_kvVl[front.kvUbVl].reservedBytes;
+        reserved = reserved > size ? reserved - size : 0;
+    }
     if (KvPfcBpEnabled() && IsPortCbfc(front.srcPort))
     {
         // The frame left for the RoCE side: hand its UB-side CBFC credit back to the
@@ -2277,6 +2514,7 @@ UbDpu::DoDispose()
         entry.second.timerEvent.Cancel();
     }
     m_kvIpqcn.clear();
+    m_kvFast.clear();
     m_flowStates.clear();
     m_portSides.clear();
     UbSwitch::DoDispose();
