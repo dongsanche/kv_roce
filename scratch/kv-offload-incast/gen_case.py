@@ -433,10 +433,10 @@ def main(argv):
                    help="VL/priority for low-priority (background) ASU flows")
     p.add_argument("--high-asu-count", type=int, default=None,
                    help="number of ASUs treated as high priority (default: half)")
-    p.add_argument("--pfc-alpha-shift", type=int, default=7,
-                   help="RoCE switch PFC dynamic xoff = SharedPoolBytes >> alpha (7 = 96KB with "
-                        "the 12MB pool; 3 = 1.5MB covers a whole PAUSE cycle at a 200G sink and "
-                        "halves the pauses)")
+    p.add_argument("--pfc-alpha-shift", type=int, default=3,
+                   help="RoCE switch PFC dynamic xoff = SharedPoolBytes >> alpha (3 = 1.5MB with "
+                        "the 12MB pool; 7 = 96KB, the earlier default, pauses often with the sink "
+                        "draining 96KB in 3.8us)")
     p.add_argument("--shared-pool-bytes", default="12582912",
                    help="UbQueueManager shared receive buffer for the union/1825 nodes; small "
                         "values make the 1825 backpressure propagate to the union so its egress "
