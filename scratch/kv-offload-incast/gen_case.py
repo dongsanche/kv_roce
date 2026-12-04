@@ -43,6 +43,13 @@ default ns3::UbPort::CbfcFlitsPerCell "8"
 default ns3::UbPort::CbfcRetCellGrainDataPacket "4"
 default ns3::UbPort::CbfcRetCellGrainControlPacket "1"
 default ns3::UbPort::CbfcInitCreditCell "6553"
+# Credit return at the 1825: a port sends a credit-return control frame once a VL owes the
+# union this many cells; below it the credit waits for a packet to piggyback on. The union ->
+# 1825 credit is 819 cells per VL (6553 shared by 8 VLs), so with the in-flight cap (few bytes
+# pushed and not yet acknowledged) a busy link can hold the whole 819 cells with the threshold
+# of the repo default (1024) never reached: the union stops, the 1825 has nothing to send, and
+# the run stalls (28+ ASUs to one NPU).
+default ns3::UbPort::CbfcCtrlCrdRtrThldCell "{cbfc_credit_return_thld}"
 default ns3::UbSwitch::FlowControl "CBFC"
 default ns3::UbSwitch::VlScheduler "{vl_scheduler}"
 # UB side keeps CBFC credit (lossless); the DPU grants credit to the ASU through the
@@ -616,6 +623,9 @@ def main(argv):
     p.add_argument("--kv-inflight-share", default="50Gbps",
                    help="in-flight cap: the part of an NPU's port one 1815e may fill "
                         "(NPU rate / ASUs: 200Gbps / 4)")
+    p.add_argument("--cbfc-credit-return-thld", default="",
+                   help="1825 CBFC credit-return threshold in cells (default 256 with "
+                        "--kv-inflight-cap, otherwise the model default 1024)")
     p.add_argument("--kv-rx-buffers", default="",
                    help="1825 KV receive buffer per VL; a request is doorbelled only while its "
                         "reservation fits (default 16MB; 2MB with --kv-inflight-cap, which "
@@ -743,6 +753,8 @@ def main(argv):
             wqe_reserve = parse_bytes(args.kv_wqe_reserve)
     if not args.kv_rx_buffers:
         args.kv_rx_buffers = "2MB" if args.kv_inflight_cap else "16MB"
+    if not args.cbfc_credit_return_thld:
+        args.cbfc_credit_return_thld = "256" if args.kv_inflight_cap else "1024"
 
     asu_port_count = args.union_count  # each ASU connects to every union
     kv = parse_bytes(args.kv_bytes)
@@ -1024,6 +1036,7 @@ def main(argv):
                                                   kv_wqe_reserve=(wqe_reserve if args.kv_inflight_cap
                                                                   else 0),
                                                   kv_rx_buffers=parse_bytes(args.kv_rx_buffers),
+                                                  cbfc_credit_return_thld=args.cbfc_credit_return_thld,
                                                   kv_read_ahead=(args.kv_read_ahead if args.kv_inflight_cap
                                                                  else 0),
                                                   kv_ssd_queue=(parse_bytes(args.kv_ssd_queue)

@@ -331,6 +331,7 @@ SSD 模型本身没有改。
 | `KvSsdQueueBytes` | 1815e | 0 | 24MB | `--kv-ssd-queue` | 已交给 SSD、未推送的字节数上限；0 表示不限 |
 | `KvSsdReadAheadUnits` | 1815e | 0 | 64 | `--kv-read-ahead` | 一个 IO 同时在读或等推送的单元数；0 表示全部一次下发 |
 | `UbQueueManager::AlphaShift` | RoCE 交换机 | — | 3 | `--pfc-alpha-shift` | PFC 暂停阈值 = 剩余共享缓存 >> 3 |
+| `UbPort::CbfcCtrlCrdRtrThldCell` | 1825 的 UB 端口 | 1024 | 256 | `--cbfc-credit-return-thld` | 1825 攒够多少个额度单元（每个 160 字节）才主动给 union 发归还帧，不够时等有帧发往 union 时顺带归还。union 到 1825 每条链路每个优先级的额度只有 819 个单元，阈值高于它时，在飞数据少的链路还不回额度，28 个及以上的 ASU 打 1 个 NPU 会卡住（试验记录 9.15 节） |
 | `KvFlowCycle` | 1815e | 0（关闭） | 0 | `--kv-flow-cycle` | 出口按时间分：一圈的长度，一圈里每个 NPU 最多推送份额 × 一圈时间（按整个 4KB 单元计，至少 1 个）；打开后与当前方案打平（第 10 节） |
 | `KvSsdFlowCycle` | 1815e | 0（关闭） | 0 | `--kv-ssd-flow-cycle` | 读 SSD 按时间分：一圈的长度，一圈里每条流最多向 SSD 提交份额 × 一圈时间（按整个 4KB 单元计，至少 1 个），各 QP 轮流；这个模式下推送时不检查在飞上限。打开后与当前方案打平（第 10 节） |
 | `KvIoSlotGap` | 1815e | 0（关闭） | 0 | `--kv-io-slot-gap` | 大 IO 整个读、按时间片错开：128KB 及以上的 IO 一次全部交给 SSD，每条流每个时间片最多开始读一个；参数是发往同一个 NPU 的各条流的时间片间隔。打开后吞吐与当前方案打平，但 1MB IO 阶段有 PFC 暂停（第 10 节） |
