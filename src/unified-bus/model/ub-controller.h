@@ -169,6 +169,16 @@ public:
     std::map<uint32_t, std::pair<uint64_t, uint64_t>>
         m_kvFlowUsed;                    // per requester: (round number, bytes pushed in it)
     EventId m_kvFlowCycleEvent;          // pumps the pushes held back by the round's end
+    Time m_kvSsdFlowCycle{0};            // time division of the SSD reads: length of one round; 0 = off
+    Time m_kvSsdCycleStart{NanoSeconds(-1)}; // start of the current round
+    uint64_t m_kvSsdCycleNo{0};          // number of the current round
+    std::map<uint32_t, std::pair<uint64_t, uint64_t>>
+        m_kvSsdUsed;                     // per requester: (round number, bytes handed to the SSD in it)
+    std::map<uint32_t, uint32_t> m_kvSsdLastQpn; // per requester: the QP served last by the SSD pump
+    EventId m_kvSsdCycleEvent;           // pumps the reads held back by the round's end
+    bool KvSsdCycled() const;
+    bool KvSsdCycleOpen(uint32_t requester, uint64_t bytes);
+    void KvSsdCycleTick();
     void KvFlowCycleSync();
     bool KvFlowSlotOpen(const KvPushTask& push, uint64_t bytes);
     void KvFlowCycleTick();

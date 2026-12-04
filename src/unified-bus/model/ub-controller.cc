@@ -180,6 +180,16 @@ TypeId UbController::GetTypeId()
                           TimeValue(Time(0)),
                           MakeTimeAccessor(&UbController::m_kvFlowCycle),
                           MakeTimeChecker())
+            .AddAttribute("KvSsdFlowCycle",
+                          "1815e SSD reads by time (with UB_KV_INFLIGHT_CAP and the paced SSD queue): "
+                          "length of one round in which every requester NPU may hand "
+                          "KvInflightShareBps x cycle bytes to the SSD, in whole read units and at "
+                          "least one unit; its QPs take turns. A requester that used its share waits "
+                          "for the next round; a round lasts the whole cycle. The in-flight cap is "
+                          "not applied when the units are pushed. 0 = off.",
+                          TimeValue(Time(0)),
+                          MakeTimeAccessor(&UbController::m_kvSsdFlowCycle),
+                          MakeTimeChecker())
             .AddAttribute("KvNodeLineRate",
                           "1815e node credit: most a node's sending rate may grow back to.",
                           DataRateValue(DataRate("200Gbps")),
@@ -1686,8 +1696,72 @@ UbController::KvStartCredit(const KvReq& req) const
 }
 
 bool
+UbController::KvSsdCycled() const
+{
+    return m_kvSsdFlowCycle > Time(0) && KvSsdPaced();
+}
+
+bool
+UbController::KvSsdCycleOpen(uint32_t requester, uint64_t bytes)
+{
+    // Time division of the SSD reads: in one round a requester may hand the SSD what its share
+    // carries in a round, and a round lasts the whole cycle.
+    const int64_t cycle = m_kvSsdFlowCycle.GetNanoSeconds();
+    const Time now = Simulator::Now();
+    if (m_kvSsdCycleStart < Time(0))
+    {
+        m_kvSsdCycleStart = now;
+    }
+    else
+    {
+        const int64_t gone = (now - m_kvSsdCycleStart).GetNanoSeconds();
+        const uint64_t rounds = static_cast<uint64_t>(gone / cycle);
+        if (rounds > 0)
+        {
+            m_kvSsdCycleStart += NanoSeconds(rounds * cycle);
+            m_kvSsdCycleNo += rounds;
+        }
+    }
+    const uint64_t unitBytes = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+    // The share is counted in whole read units, at least one.
+    uint64_t budget =
+        static_cast<uint64_t>(m_kvInflightShareBps.GetBitRate() * 1e-9 * static_cast<double>(cycle) / 8.0);
+    budget = std::max<uint64_t>(1, budget / unitBytes) * unitBytes;
+    auto used = m_kvSsdUsed.find(requester);
+    if (used == m_kvSsdUsed.end() || used->second.first != m_kvSsdCycleNo)
+    {
+        used = m_kvSsdUsed.insert_or_assign(requester, std::make_pair(m_kvSsdCycleNo, 0)).first;
+    }
+    if (used->second.second + bytes <= budget)
+    {
+        used->second.second += bytes;
+        return true;
+    }
+    // Out of its share: it waits for the end of the round. A round always lasts the whole cycle:
+    // started early once every requester had used its share, it ended as soon as they had, and
+    // requesters that submit together were not paced at all.
+    if (!m_kvSsdCycleEvent.IsPending())
+    {
+        m_kvSsdCycleEvent = Simulator::Schedule(m_kvSsdCycleStart + m_kvSsdFlowCycle - now,
+                                                &UbController::KvSsdCycleTick, this);
+    }
+    return false;
+}
+
+void
+UbController::KvSsdCycleTick()
+{
+    // The round ended on time: the reads held back by their requester's share go again.
+    KvSsdPump();
+}
+
+bool
 UbController::KvChargeUnit(const KvPushTask& push, uint64_t bytes)
 {
+    if (KvSsdCycled())
+    {
+        return true; // the SSD reads are paced instead: nothing is charged or held at the push
+    }
     // One unit leaves: it takes its credit from the requester's chain (and the node's pool with
     // per-QP chains, and the global credit for a big IO) until the 1825 acknowledges it.
     const int64_t need = static_cast<int64_t>(bytes);
@@ -1829,6 +1903,10 @@ UbController::KvReturnCredit(const KvAckRecord& record, uint64_t bytes)
 {
     // The requester's NIC took the data: its credit is free again, from the requester's chain
     // and, for a big IO, from the global credit.
+    if (KvSsdCycled())
+    {
+        return; // nothing was charged for this unit (see KvChargeUnit)
+    }
     if (!(record.big && m_kvNodeCredit))
     {
         KvChainFree(KvChainKey(record.client, record.qpn)) += static_cast<int64_t>(bytes);
@@ -2084,12 +2162,41 @@ UbController::KvSsdPump()
                 it = m_kvSsdWait.erase(it);
                 continue;
             }
-            const uint64_t taskKey = line.front();
+            uint64_t taskKey = line.front();
+            if (KvSsdCycled())
+            {
+                // The requester's QPs take turns: the first IO of a QP other than the one served
+                // last comes to the head of the line.
+                const uint32_t last = m_kvSsdLastQpn[it->first];
+                for (size_t k = 0; k < line.size(); ++k)
+                {
+                    const auto cand = m_kvPushTasks.find(line[k]);
+                    if (cand != m_kvPushTasks.end() && cand->second.qpn != last &&
+                        cand->second.nextRead < cand->second.unitsTotal)
+                    {
+                        for (size_t j = 0; j < k; ++j)
+                        {
+                            line.push_back(line.front());
+                            line.pop_front();
+                        }
+                        break;
+                    }
+                }
+                taskKey = line.front();
+            }
             KvPushTask& push = m_kvPushTasks[taskKey];
-            if (push.readsLeft + push.ready.size() < ahead)
+            // Time division of the SSD reads: the unit needs its requester's share of the round.
+            const bool ssdTurn =
+                push.nextRead < push.unitsTotal && push.readsLeft + push.ready.size() < ahead &&
+                (!KvSsdCycled() || KvSsdCycleOpen(it->first, unit));
+            if (push.readsLeft + push.ready.size() < ahead && ssdTurn)
             {
                 const uint64_t unitBytes =
                     std::min(unit, push.remaining - static_cast<uint64_t>(push.nextRead) * unit);
+                if (KvSsdCycled())
+                {
+                    m_kvSsdLastQpn[it->first] = push.qpn;
+                }
                 // In-flight gate at the SSD: the unit takes its flow's in-flight credit here and
                 // holds it until its data is acknowledged. No room: the IO stays in its line and
                 // the next requester is tried; the credit of an ack brings the pump back.

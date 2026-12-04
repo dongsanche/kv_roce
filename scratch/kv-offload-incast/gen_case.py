@@ -183,6 +183,7 @@ default ns3::UbController::KvSsdReadAheadUnits "{kv_read_ahead}"
 default ns3::UbController::KvSsdQueueBytes "{kv_ssd_queue}"
 default ns3::UbController::KvRttBaseWindow "{kv_rtt_base_window}"
 default ns3::UbController::KvFlowCycle "{kv_flow_cycle}"
+default ns3::UbController::KvSsdFlowCycle "{kv_ssd_flow_cycle}"
 default ns3::UbController::KvNodeCnpPeriod "{kv_node_cnp_period}"
 default ns3::UbDpu::KvIpqcnCnpPeriod "{kv_ipqcn_cnp_period}"
 default ns3::UbDpu::KvIpqcnAlphaGain "{kv_ipqcn_alpha_gain}"
@@ -632,6 +633,11 @@ def main(argv):
                    help="take the in-flight credit when a unit is handed to the SSD, so the SSD "
                         "reads a unit only when its flow has room (with --kv-inflight-cap); the "
                         "credit then covers the SSD access time, raise --kv-inflight-margin")
+    p.add_argument("--kv-ssd-flow-cycle", default="0",
+                   help="time division of the 1815e SSD reads (with --kv-inflight-cap): one round in "
+                        "which every requester NPU may hand its share x cycle bytes to the SSD in "
+                        "whole 4KB units (at least one) per round of a full cycle, its QPs taking turns; the in-flight cap is "
+                        "not applied at the push, e.g. '8us'; 0 = off")
     p.add_argument("--kv-flow-cycle", default="0",
                    help="time division of the 1815e egress (with --kv-inflight-cap): one round in "
                         "which every requester NPU may push its share x cycle bytes in whole 4KB "
@@ -1006,6 +1012,7 @@ def main(argv):
                                                   kv_inflight_cap="true" if args.kv_inflight_cap else "false",
                                                   kv_inflight_gate_ssd="true" if args.kv_inflight_gate_ssd else "false",
                                                   kv_flow_cycle=args.kv_flow_cycle,
+                                                  kv_ssd_flow_cycle=args.kv_ssd_flow_cycle,
                                                   kv_inflight_share=args.kv_inflight_share,
                                                   kv_inflight_margin=parse_bytes(args.kv_inflight_margin),
                                                   kv_wqe_reserve=(wqe_reserve if args.kv_inflight_cap
