@@ -206,5 +206,6 @@ KV 帧走直通路径 `DirectForwardKvFrame`，不进入交换机的 ingress buf
 incast 卡死、headroom 定容、PFC/DCQCN 分工、尾丢与重传的完整排查与参数讨论，
 见 `kv-cache-offload-ub-roce-findings.md`；当前方案的关键参数和实测性能在其第 0 节。
 从 ECN 标记到 PFC 暂停的反应时间分析、base 方案和快速检测的实测见
-`kv-cache-offload-ecn-pfc-reaction-analysis.md`；1815e 在途上限的实验过程、最终参数和资源占用见
+`kv-cache-offload-ecn-pfc-reaction-analysis.md`；1815e 在途上限的每处改动、设计思路和最终参数见
+`kv-cache-offload-inflight-cap-design.md`，按时间顺序的实验过程和资源占用见
 `kv-cache-offload-inflight-cap-trials.md`。

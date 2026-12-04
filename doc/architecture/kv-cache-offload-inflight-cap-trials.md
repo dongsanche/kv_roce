@@ -5,6 +5,7 @@
 > `kv-cache-offload-ecn-pfc-reaction-analysis.md` 第 7.5 节，历史排查见
 > `kv-cache-offload-ub-roce-findings.md`，总体架构见 `kv-cache-offload-ub-roce.md` 第 6、7 节。
 > 文中吞吐单位 Gbps，延迟单位 µs；"利用率"是窗口吞吐占每级 1600Gbps 的比例。
+> 按改动组织的说明（每处改动的问题、思路、做法和效果）见 `kv-cache-offload-inflight-cap-design.md`。
 
 ## 0. 结论
 
