@@ -123,14 +123,14 @@ KV 帧走直通路径 `DirectForwardKvFrame`，不进入交换机的 ingress buf
 - **请求队列**：每个 VL 一个，VL 内每个 QP 一个 FIFO，按 QP 轮转、每 QP 一轮一个 WQE。
   队列容量 `PullRequestQueueCap`（4096 个包）。
 - **doorbell 即许可**：只有该 VL 的接收预留加上本次 doorbell 要新增的预留不超过 `KvRxBuffersBytes`
-  （默认 16MB / VL，打开在途上限时生成器写 2MB）时才放行一个请求。预留随数据帧转发到 RoCE 口
+  （默认 16MB / VL，打开在飞上限时生成器写 2MB）时才放行一个请求。预留随数据帧转发到 RoCE 口
   逐帧释放。
 - **预留的两种算法**：`KvWqeReserveBytes` 为 0（默认）时一个请求预留它的整个 WQE 长度，
-  所以 16MB 同时容纳 16 个 1MB IO，每条流同一时刻只有 1 个。打开 1815e 在途上限后生成器把它写成
+  所以 16MB 同时容纳 16 个 1MB IO，每条流同一时刻只有 1 个。打开 1815e 在飞上限后生成器把它写成
   约 56KB（份额 25Gbps 时约 40KB）：每条流（一个 1815e 发往一个 NPU）最多预留这么多，与这条流有多少
   WQE、多长无关，
   预留随这条流的数据转发逐步释放。同时能接纳的 IO 数量增加几十倍。这时缓冲也不再需要 16MB：
-  生成器打开在途上限时把它写成 2MB（`KvRxBuffersBytes`），实测与 16MB 的结果逐位相同；不开在途
+  生成器打开在飞上限时把它写成 2MB（`KvRxBuffersBytes`），实测与 16MB 的结果逐位相同；不开在飞
   上限时仍是 16MB，见 `kv-cache-offload-inflight-cap-trials.md` 9.4 节。
   见 `kv-cache-offload-inflight-cap-trials.md` 3.3–3.5 节。
 - **接收缓冲与出口**：到达的数据按（RoCE 口，VL）排队。端口发送队列只留 2 帧
@@ -172,18 +172,18 @@ KV 帧走直通路径 `DirectForwardKvFrame`，不进入交换机的 ingress buf
   后面的 IO 停在请求队列里不再读 SSD。
 - **SSD 模型**（`UbSsd`）：每个 1815e 挂 `SsdCount` 块盘，每盘 `LanesPerSsd` 条并行通道负责
   访问延迟，再由盘自己的带宽服务器传出数据。详见 `asu-ssd-storage-model.md`。
-- **在途上限**（`UB_KV_INFLIGHT_CAP`，可选，当前性能最好的设置）：每条流发往一个 NPU、尚未被 NPU
+- **在飞上限**（`UB_KV_INFLIGHT_CAP`，可选，当前性能最好的设置）：每条流发往一个 NPU、尚未被 NPU
   网卡确认的字节数不超过 `KvInflightShareBps × 基准往返时间 + KvInflightMarginBytes`
   （50Gbps、24KB，取整到 4KB 单元，不低于 2 个单元）。基准往返时间是 1ms 窗口内的最小值。
-  大 IO 也计入，不再使用全局信用；收到拥塞通知不做乘法降速。等待在途量的 IO 轮流取用，
+  大 IO 也计入，不再使用全局信用；收到拥塞通知不做乘法降速。等待在飞量的 IO 轮流取用，
   一个 IO 推出一个单元后重新排队。
 - **SSD 队列**（`KvSsdQueueBytes` 24MB，`KvSsdReadAheadUnits` 64）：已交给 SSD 或已读回、尚未推送的
   字节数不超过上限；IO 按请求方排队、轮流提交，一个单元推送后才补交下一个。
 - 这两项都关闭时，行为与之前相同：一个 IO 开始时把全部单元交给 SSD，信用在 IO 开始时按整个长度扣除。
 - **交换机的 PFC 暂停阈值**：动态阈值 = 剩余共享缓存 >> `AlphaShift`，共享缓存 12MB。生成器默认
   `AlphaShift` 3（空闲时约 1.5MB）；原来的默认值 7 只有 96KB，按 NPU 口 200Gbps 只够排 3.8µs。
-  它要和在途上限一起用：在途上限让一个 NPU 口上所有流的在途数据之和低于阈值，暂停降到 0；
-  不开在途上限时阈值调大后暂停仍占端口时间的 30%。
+  它要和在飞上限一起用：在飞上限让一个 NPU 口上所有流的在飞数据之和低于阈值，暂停降到 0；
+  不开在飞上限时阈值调大后暂停仍占端口时间的 30%。
 
 当前方案的完整描述（机制、参数、运行方法、结果、代价）见 `kv-cache-offload-inflight-cap-design.md`；
 每一步的实验过程见 `kv-cache-offload-inflight-cap-trials.md`。
@@ -216,8 +216,8 @@ KV 帧走直通路径 `DirectForwardKvFrame`，不进入交换机的 ingress buf
 incast 卡死、headroom 定容、PFC/DCQCN 分工、尾丢与重传的完整排查与参数讨论，
 见 `kv-cache-offload-ub-roce-findings.md`；当前方案的关键参数和实测性能在其第 0 节。
 从 ECN 标记到 PFC 暂停的反应时间分析、base 方案和快速检测的实测见
-`kv-cache-offload-ecn-pfc-reaction-analysis.md`。当前方案（1815e 在途上限，加上 1825 按流预留接收
+`kv-cache-offload-ecn-pfc-reaction-analysis.md`。当前方案（1815e 在飞上限，加上 1825 按流预留接收
 缓冲、1815e 的 SSD 队列、交换机暂停阈值）的完整描述见 `kv-cache-offload-inflight-cap-design.md`，
 按时间顺序的实验过程和资源占用见 `kv-cache-offload-inflight-cap-trials.md`。多个 ASU 打少数 NPU 的
 场景（8 个 ASU、16 个端口、每个（NPU，ASU 端口）2 个 QP，打 1 个或 4 个 NPU）：打 1 个 NPU 时各种
-设置都是 95%–98%，打 4 个 NPU 时不开在途上限 57%、开在途上限 91%–92% 且 PFC 暂停为 0。
+设置都是 95%–98%，打 4 个 NPU 时不开在飞上限 57%、开在飞上限 91%–92% 且 PFC 暂停为 0。

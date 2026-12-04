@@ -5,7 +5,7 @@
 实施计划见 `kv-cache-offload-ub-roce-implementation-plan.md`。
 
 KV-push 路径**当前**的场景、流程和关键机制见第 0 节；第 1–18 节是早期 URMA READ 模型的排障记录，
-第 19 节是 KV-push 的迭代过程，第 20 节是 1815e 在途上限的结论，与前文冲突时以第 0 节和第 20 节为准。
+第 19 节是 KV-push 的迭代过程，第 20 节是 1815e 在飞上限的结论，与前文冲突时以第 0 节和第 20 节为准。
 
 ## 0. 当前方案总览（场景、流程、关键机制）
 
@@ -124,7 +124,7 @@ flowchart TD
 
 ### 0.4 关键机制
 
-> 本表是在途上限加入之前的机制。在途上限、1825 按流预留和 1815e 的 SSD 队列见第 20 节。
+> 本表是在飞上限加入之前的机制。在飞上限、1825 按流预留和 1815e 的 SSD 队列见第 20 节。
 
 | 位置 | 机制 | 关键参数（实验取值） | 作用与实测 |
 |---|---|---|---|
@@ -151,7 +151,7 @@ flowchart TD
 
 ### 0.5 当前性能
 
-> 本节的数据是在途上限加入之前几轮实验的结果，对应"固定信用"阶段。之后在 1815e 上加了在途上限，
+> 本节的数据是在飞上限加入之前几轮实验的结果，对应"固定信用"阶段。之后在 1815e 上加了在飞上限，
 > 四个场景的利用率从 36%–64% 提高到 73%–82%，最新数据见第 20 节和
 > `kv-cache-offload-inflight-cap-trials.md`；本节内容保留作对照。
 
@@ -546,7 +546,7 @@ CNP 修复后（§10），4-ASU / 2-union / 2×1825 / 1-NPU（8:1 汇聚）TT+CT
   CNP → 网关降速。
 - **UB 侧没有拥塞可标**：网关 16MB buffer 把 ASU 突发整个吃掉，union→网关队列几乎从没
   超过 Kmin，DCQCN 不启动。
-- 所以 UB 侧看到的 credit 降到 ~850KB **不是"拥塞反压"**，是 credit 窗口的正常在途限制
+- 所以 UB 侧看到的 credit 降到 ~850KB **不是"拥塞反压"**，是 credit 窗口的正常在飞限制
   （ASU 想发 400G，网关只能 ~100G 吐）。TT 模式 proxy 的 buffer 把两个拥塞域"完全隔断"
   （§6.4），UB 域无拥塞、RoCE 域才是 DCQCN+PFC 叠加。
 
@@ -1041,7 +1041,7 @@ pull 关闭时零行为变化（8/8 任务回归通过）。
 - **1815e 无 credit**：收到 doorbell 请求才生成响应→响应生成被请求投递自然节流。
 
 推导：**请求的投递本身就是授权**。19.13 实现的 CTP_PULL token / ASU 侧 WQE 门是多余
-抽象，应删除；改为 1825 侧请求队列 + doorbell 节流（门：该流在途数据 outstanding <
+抽象，应删除；改为 1825 侧请求队列 + doorbell 节流（门：该流在飞数据 outstanding <
 PullWindowBytes，即 pull 速度对 union 的上限保护；数据排空后继续放行请求）。请求与
 应答（CNP/CQE）分流：CTP_DATA（RoCE→UB）进请求队列；CTP_CNP/CTP_CQE 直通（延迟敏感）。
 
@@ -1064,7 +1064,7 @@ pull+CC 开（CNP 风暴 pacing 债务冻结）仍为 CC 侧老病（19.13 第 1
 正交，待 CC 恢复机制修复后复测。
 
 架构现状（与用户确认真实硬件一致）：union = VOQ buffer + per-NL ECN 打标 + SP/DWRR；
-1825 = RoCE↔UB 转换 + 请求队列/主动 doorbell（PullWindowBytes=1MB 默认，门 = 在途数据
+1825 = RoCE↔UB 转换 + 请求队列/主动 doorbell（PullWindowBytes=1MB 默认，门 = 在飞数据
 < 窗口）；1815e = 无 CBFC credit，按 doorbell 请求生成响应。
 
 
@@ -1078,13 +1078,13 @@ pull+CC 开（CNP 风暴 pacing 债务冻结）仍为 CC 侧老病（19.13 第 1
 修复（`PullWindowBytes` 语义扩展 + `PullRequestQueueCap`）：
 - `pullDoorbellReserved`：每 doorbell 一个请求段即预记 UB_MTU(4KB) 响应字节（实测
   2048 请求段/8MB 读 = 1:1 段映射）；数据到达时结算（reserved −= 到达字节）。门变为
-  `outstanding + reserved < PullWindowBytes` → **在途（已放行请求 + 已到达数据）恒 ≤ 窗口**。
+  `outstanding + reserved < PullWindowBytes` → **在飞（已放行请求 + 已到达数据）恒 ≤ 窗口**。
 - 请求队列上限 `PullRequestQueueCap`（默认 4096 包/flow）；超限丢包并计数
   （`1825 request queue full`，真实设备语义为 NAK/扣 SQ credit）。
 
 验证：pull+no-cc 8/8 完成、0 丢包、per-task mean 1953µs（修复前 1961µs，性能无损）。
-现在的完整不变量：每流 在途请求承诺 + 数据 ≤ 1MB 窗口；请求队列 ≤ 4096 包；
-union 在途 ≤ 窗口 × 流数（≤ 12.5MB pool，自洽）。
+现在的完整不变量：每流 在飞请求承诺 + 数据 ≤ 1MB 窗口；请求队列 ≤ 4096 包；
+union 在飞 ≤ 窗口 × 流数（≤ 12.5MB pool，自洽）。
 
 
 ### 19.17 KV-push 协议（UB 之上的简单自定义包头，跑通）
@@ -1264,7 +1264,7 @@ credit 退场终态（19.21-19.22）下的基准与压测（均 0 丢包）：
    深度天然上界 = NPU 每 outstanding 读数（SQ 深度）；超限走计数丢包（"1825 KV
    request queue full"），配置上界需与 NPU SQ 深度匹配（§19.16 参数关系）。
 2. **数据 pending（1825）**：无显式上限的 std::queue，但被 **KV 信用窗口隐式约束**：
-   信用转发 RoCE 成功才回补 → 每流在途（已发未转发）≤ 1MB 窗口 → 8 流 ≤ 8MB 总量。
+   信用转发 RoCE 成功才回补 → 每流在飞（已发未转发）≤ 1MB 窗口 → 8 流 ≤ 8MB 总量。
    实测三种压力下 0 丢包；数学上界 = 流数 × PullWindowBytes。
 3. **union VOQ**：FC=NONE 后只承载 KV 窗口突发的瞬态（打标观测到 p50 1.3MB 的批驻留，
    §19.22），无常驻拥塞。
@@ -1288,7 +1288,7 @@ credit 退场终态（19.21-19.22）下的基准与压测（均 0 丢包）：
    到达时全部并发推送，与 1825 的每流单 WQE 串行（kvPushActive）不一致。修复：
    `m_kvFlowOrder` 每流 FIFO，只有队头任务泵，完成后退役下一个（PumpKvFlow）。
 3. **每次 doorbell 全额授窗**（DPU）：32 次激活 × 1MB = 32MB 授信，破坏
-   在途<=窗口不变量。修复：`kvWindowOutstanding` 记账，doorbell 只补足到窗口。
+   在飞<=窗口不变量。修复：`kvWindowOutstanding` 记账，doorbell 只补足到窗口。
 
 修复后 100/100 完成、0 丢包，回归（单 NPU/四象限两臂）全过。
 
@@ -1846,12 +1846,12 @@ QP 数扫描（1MB 饱和，1 倍负载，修复后）：
 
 **验证**：重建零报错；smoke `2nodes_single-tp` 零丢包；本节所有运行零丢包、全部 IO 完成。
 
-## 20. 1815e 在途上限：从 36%–64% 到 73%–82%
+## 20. 1815e 在飞上限：从 36%–64% 到 73%–82%
 
 完整的过程、每一步的数据和途中修复的问题单独记在 `kv-cache-offload-inflight-cap-trials.md`，
 这里只留结论。条件同 0.1 节，8 个 NPU，每个（NPU，ASU 端口）`1MBx8,64KBx128`，种子 1，零丢包。
 
-| 场景 | node 链 4MB | 按单元扣、信用 64KB | 在途上限（最终设置） | 在途上限的 PFC 暂停占比 |
+| 场景 | node 链 4MB | 按单元扣、信用 64KB | 在飞上限（最终设置） | 在飞上限的 PFC 暂停占比 |
 |---|---|---|---|---|
 | 大小 IO 混合、共用 VL | 571（36%） | 630（39%） | 1179（74%） | 0% |
 | 大小 IO 混合、分 VL | 576（36%） | 856（54%） | 1162（73%） | 0% |
@@ -1859,8 +1859,8 @@ QP 数扫描（1MB 饱和，1 倍负载，修复后）：
 | 纯 1MB、共用 VL | 710（44%） | 938（59%） | 1318（82%） | 0% |
 
 以上是 8 个 NPU 读 4 个 ASU 的场景。换成 8 个 ASU（16 个 200Gbps 端口）、每个（NPU，ASU 端口）
-2 个 QP、打 1 个或 4 个 NPU 时：打 1 个 NPU 各种设置都是 95%–98%（在途上限把 PFC 暂停从 32%
-降到 0%–2%）；打 4 个 NPU、1MB 和 64KB 混合时不开在途上限 57%、固定 64KB 信用 50%、开在途
+2 个 QP、打 1 个或 4 个 NPU 时：打 1 个 NPU 各种设置都是 95%–98%（在飞上限把 PFC 暂停从 32%
+降到 0%–2%）；打 4 个 NPU、1MB 和 64KB 混合时不开在飞上限 57%、固定 64KB 信用 50%、开在飞
 上限 89%–91%；72KB 和 8KB 混合时不开 86%、开 93%–94%。数据和读数见
 `kv-cache-offload-inflight-cap-trials.md` 第 9 节。
 
@@ -1868,14 +1868,14 @@ QP 数扫描（1MB 饱和，1 倍负载，修复后）：
 
 | 机制 | 参数 | 取值 |
 |---|---|---|
-| 1815e 在途上限：每条流发往一个 NPU、未被确认的字节数 | `KvInflightShareBps` × 基准往返 + `KvInflightMarginBytes` | 50Gbps、24KB，即 7 个 4KB 单元 |
+| 1815e 在飞上限：每条流发往一个 NPU、未被确认的字节数 | `KvInflightShareBps` × 基准往返 + `KvInflightMarginBytes` | 50Gbps、24KB，即 7 个 4KB 单元 |
 | 1825 接收缓冲按流预留 | `KvWqeReserveBytes` | 约 56KB，缓冲仍是 16MB |
 | 1815e 的 SSD 队列按请求方轮转、总量有界 | `KvSsdQueueBytes`、`KvSsdReadAheadUnits` | 24MB、64 个单元 |
 
 **三条结论**：
 
-1. **只限在途数据不够。** 在途上限单独就能把 PFC 暂停从几万次降到 0，但吞吐不变（混合共用 VL 512G）。
-   多数 IO 那时没有到 1815e：1825 按"整个 WQE"预留接收缓冲，全系统同一时刻只有 32 个 1MB IO 在途。
+1. **只限在飞数据不够。** 在飞上限单独就能把 PFC 暂停从几万次降到 0，但吞吐不变（混合共用 VL 512G）。
+   多数 IO 那时没有到 1815e：1825 按"整个 WQE"预留接收缓冲，全系统同一时刻只有 32 个 1MB IO 在飞。
 2. **1825 的缓冲不需要放大。** 把缓冲直接改成 128MB 时是 983G；保持 16MB、把预留改成按流计算后是
    1039G，两者相同。
 3. **SSD 一侧也要按请求方公平。** 一个阶段的所有请求一开始就把全部单元交给 SSD，SSD 按提交顺序
@@ -1886,15 +1886,15 @@ QP 数扫描（1MB 饱和，1 倍负载，修复后）：
 一个 ASU 的 128MB 都在队列里）。**代价**：1MB IO 的 p50 从约 4.0ms 升到约 5.9ms。
 
 **仍然存在的损失**：阶段切换时每个 NPU 有一段没有数据的时间（小 IO 要等大 IO 全部完成，再等一次
-SSD 延迟，约 0.75ms，回升约 0.5ms）；稳态是 1450–1500G（91%–94%），受每条流 7 个单元的在途上限
+SSD 延迟，约 0.75ms，回升约 0.5ms）；稳态是 1450–1500G（91%–94%），受每条流 7 个单元的在飞上限
 约束，余量加到 32KB 时 PFC 暂停又占到 4%；收尾约 0.75ms。
 
 **之后的四处配套改动**（数据和读数见 `kv-cache-offload-inflight-cap-trials.md` 第 9 节）：
 
 | 改动 | 参数 | 结果 |
 |---|---|---|
-| 份额按拓扑取值：8 个 ASU 打少数 NPU 时每条流 25Gbps | `KvInflightShareBps` | 8 个 ASU 打 4 个 NPU：不开在途上限 453G（57%），开在途上限 727G（91%） |
+| 份额按拓扑取值：8 个 ASU 打少数 NPU 时每条流 25Gbps | `KvInflightShareBps` | 8 个 ASU 打 4 个 NPU：不开在飞上限 453G（57%），开在飞上限 727G（91%） |
 | 1825 接收缓冲从 16MB 缩到 2MB | `KvRxBuffersBytes` | 2MB 到 16MB 的结果逐位相同；1MB 降到 626G；再小仿真卡住 |
-| 交换机 PFC 暂停阈值从 96KB 调到约 1.5MB | `AlphaShift` 3（生成器默认） | 开在途上限时暂停从 22427 次降到 0，吞吐不变；不开时暂停仍占 30% |
+| 交换机 PFC 暂停阈值从 96KB 调到约 1.5MB | `AlphaShift` 3（生成器默认） | 开在飞上限时暂停从 22427 次降到 0，吞吐不变；不开时暂停仍占 30% |
 
 当前方案的完整描述见 `kv-cache-offload-inflight-cap-design.md`。
