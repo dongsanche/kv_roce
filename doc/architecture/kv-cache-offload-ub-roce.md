@@ -127,7 +127,9 @@ KV 帧走直通路径 `DirectForwardKvFrame`，不进入交换机的 ingress buf
 - **预留的两种算法**：`KvWqeReserveBytes` 为 0（默认）时一个请求预留它的整个 WQE 长度，
   所以 16MB 同时容纳 16 个 1MB IO，每条流同一时刻只有 1 个。打开 1815e 在途上限后生成器把它写成
   约 56KB：每条流（一个 1815e 发往一个 NPU）最多预留这么多，与这条流有多少 WQE、多长无关，
-  预留随这条流的数据转发逐步释放。缓冲仍是 16MB，同时能接纳的 IO 数量增加几十倍。
+  预留随这条流的数据转发逐步释放。同时能接纳的 IO 数量增加几十倍。这时缓冲也不再需要 16MB：
+  生成器打开在途上限时把它写成 2MB（`KvRxBuffersBytes`），实测与 16MB 的结果逐位相同；不开在途
+  上限时仍是 16MB，见 `kv-cache-offload-inflight-cap-trials.md` 9.4 节。
   见 `kv-cache-offload-inflight-cap-trials.md` 3.3–3.5 节。
 - **接收缓冲与出口**：到达的数据按（RoCE 口，VL）排队。端口发送队列只留 2 帧
   （`RoceEgressBytes`），排空时在各 VL 间逐帧轮转补帧。

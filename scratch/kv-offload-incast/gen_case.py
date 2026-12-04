@@ -177,6 +177,7 @@ global UB_KV_INFLIGHT_CAP "{kv_inflight_cap}"
 default ns3::UbController::KvInflightShareBps "{kv_inflight_share}"
 default ns3::UbController::KvInflightMarginBytes "{kv_inflight_margin}"
 default ns3::UbDpu::KvWqeReserveBytes "{kv_wqe_reserve}"
+default ns3::UbDpu::KvRxBuffersBytes "{kv_rx_buffers}"
 default ns3::UbController::KvSsdReadAheadUnits "{kv_read_ahead}"
 default ns3::UbController::KvSsdQueueBytes "{kv_ssd_queue}"
 default ns3::UbController::KvRttBaseWindow "{kv_rtt_base_window}"
@@ -611,6 +612,11 @@ def main(argv):
     p.add_argument("--kv-inflight-share", default="50Gbps",
                    help="in-flight cap: the part of an NPU's port one 1815e may fill "
                         "(NPU rate / ASUs: 200Gbps / 4)")
+    p.add_argument("--kv-rx-buffers", default="",
+                   help="1825 KV receive buffer per VL; a request is doorbelled only while its "
+                        "reservation fits (default 16MB; 2MB with --kv-inflight-cap, which "
+                        "reserves about 40KB per flow instead of the whole WQE; below 1MB the "
+                        "1825 admits too few requests and at 512KB the simulation stalls)")
     p.add_argument("--kv-wqe-reserve", default="",
                    help="in-flight cap: receive-buffer bytes the 1825 reserves per doorbelled WQE "
                         "instead of its whole length (default: share * the 1815e's initial round "
@@ -713,6 +719,8 @@ def main(argv):
         wqe_reserve = max(2 * unit, int(share_bps * 5e-6 / 8) + parse_bytes(args.kv_inflight_margin))
         if args.kv_wqe_reserve:
             wqe_reserve = parse_bytes(args.kv_wqe_reserve)
+    if not args.kv_rx_buffers:
+        args.kv_rx_buffers = "2MB" if args.kv_inflight_cap else "16MB"
 
     asu_port_count = args.union_count  # each ASU connects to every union
     kv = parse_bytes(args.kv_bytes)
@@ -989,6 +997,7 @@ def main(argv):
                                                   kv_inflight_margin=parse_bytes(args.kv_inflight_margin),
                                                   kv_wqe_reserve=(wqe_reserve if args.kv_inflight_cap
                                                                   else 0),
+                                                  kv_rx_buffers=parse_bytes(args.kv_rx_buffers),
                                                   kv_read_ahead=(args.kv_read_ahead if args.kv_inflight_cap
                                                                  else 0),
                                                   kv_ssd_queue=(parse_bytes(args.kv_ssd_queue)
