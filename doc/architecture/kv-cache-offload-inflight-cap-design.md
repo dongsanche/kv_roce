@@ -502,36 +502,74 @@ flowchart LR
 | 8 确认转交和信用归还 | 1825 → 1815e | 1825 把确认转给服务这个 QP 的 1815e；数据帧转发到 RoCE 口后，把 UB 侧的信用还给 union |
 | 9 PFC 暂停和恢复 | 交换机 → 1825 | 交换机发往 NPU 的入口队列超过暂停阈值时暂停，回落到恢复线以下时恢复；暂停期间 1825 这个口的这个优先级不发送 |
 
-**当前方案：控制点在信号 5（推送数据帧）**
+下面三张时序图的画法和 3.2 节相同，写明每一步谁发给谁、在哪里检查。标"控制点"的步骤是各个方案
+不一样的地方。
+
+**当前方案：读出的单元在推送时受在途上限约束**
 
 ```mermaid
-flowchart LR
-    SSD -- "4 单元读回，每个 IO 最多提前读 64 个单元" --> A[1815e]
-    A -- "5 推送前检查：这条流未确认的字节数不超过 6–7 个单元<br/>不够就等信号 8" --> D[1825]
-    D -- "6" --> NPU[NPU]
-    NPU -- "7 确认" --> D
-    D -- "8 确认转给 1815e，归还一个单元的额度" --> A
+sequenceDiagram
+    participant N as NPU
+    participant S as RoCE 交换机
+    participant D as 1825
+    participant A as 1815e
+    participant SSD
+    N->>D: 1. KV_READ_REQ（一个 IO 一个请求）
+    D->>A: 2. 放行请求，经 union
+    A->>SSD: 3. 交给 SSD 读：每个 IO 最多提前读 64 个单元，不限节奏
+    SSD-->>A: 4. 读回一个 4KB 单元
+    A->>A: 5. 控制点：这条流未确认的字节数够不够再加一个单元？<br/>上限约 28–31KB（6–7 个单元）；不够就等
+    A->>D: 6. 推送 KV_DATA，经 union
+    D->>S: 7. 转成 RDMA write 发往交换机
+    S->>N: 8. 转发给 NPU
+    N-->>D: 9. KV_ACK
+    D-->>A: 10. 确认转给 1815e
+    A->>A: 11. 归还一个单元的额度，等待中的单元可以推送
 ```
 
-**分支方案一（`KvSsdFlowCycle`）：控制点在信号 3（交给 SSD 读）**
+**分支方案一（`KvSsdFlowCycle`）：控制点在交给 SSD 这一步，按 4KB 单元分圈**
 
 ```mermaid
-flowchart LR
-    A[1815e] -- "3 每条流一圈 8µs 最多交 6 个单元，各 QP 轮流<br/>用完的流等下一圈" --> SSD[SSD]
-    SSD -- "4 单元读回" --> A
-    A -- "5 读回就发，不检查" --> D[1825]
-    D -- "6" --> NPU[NPU]
+sequenceDiagram
+    participant N as NPU
+    participant S as RoCE 交换机
+    participant D as 1825
+    participant A as 1815e
+    participant SSD
+    N->>D: 1. KV_READ_REQ（一个 IO 一个请求）
+    D->>A: 2. 放行请求，经 union
+    A->>A: 3. 控制点：这条流这一圈（8µs）交给 SSD 的单元到 6 个了吗？<br/>到了就等下一圈；各 QP 轮流，每次交 1 个单元
+    A->>SSD: 4. 交给 SSD 读 1 个单元
+    SSD-->>A: 5. 读回一个 4KB 单元（重复 3–5，直到这个 IO 的单元交完）
+    A->>D: 6. 读回就推送 KV_DATA，不检查未确认的字节数
+    D->>S: 7. 转成 RDMA write 发往交换机
+    S->>N: 8. 转发给 NPU
+    N-->>D: 9. KV_ACK
+    D-->>A: 10. 确认转给 1815e（不用于控制发送）
 ```
 
-**分支方案二（`KvIoSlotGap`）：大 IO 的控制点在信号 3，整个 IO 一次交付**
+**分支方案二（`KvIoSlotGap`）：大 IO 整个交给 SSD，控制点在时间片**
 
 ```mermaid
-flowchart LR
-    A[1815e] -- "3 大 IO（128KB 及以上）：每条流每 336µs 的时间片里<br/>把一整个 IO 的单元一次交给 SSD；小 IO 同方案一" --> SSD[SSD]
-    SSD -- "4 一个 1MB IO 由一块盘服务，约 93Gbps 成批读回" --> A
-    A -- "5 读回就发，不检查" --> D[1825]
-    D -- "6 几条流的读回重叠时，交换机入口超过阈值" --> SW[交换机]
-    SW -. "9 暂停（中位数 0.41µs）" .-> D
+sequenceDiagram
+    participant N as NPU
+    participant S as RoCE 交换机
+    participant D as 1825
+    participant A as 1815e
+    participant SSD
+    N->>D: 1. KV_READ_REQ（一个 1MB IO）
+    D->>A: 2. 放行请求，经 union
+    A->>A: 3. 控制点：现在是这条流的时间片吗（每 336µs 一次）？<br/>不是就等到时间片
+    A->>SSD: 4. 把这个 IO 的 256 个单元一次全部交给 SSD
+    SSD-->>A: 5. 由一块盘服务，单元成批读回（约 93Gbps）
+    A->>D: 6. 读回就推送 KV_DATA，不检查未确认的字节数
+    D->>S: 7. 转成 RDMA write 发往交换机
+    S->>S: 8. 几条流同时读回时，入口队列超过约 1.5MB
+    S-->>D: 9. PFC 暂停（每次中位数 0.41µs），回落后恢复
+    S->>N: 10. 转发给 NPU
+    N-->>D: 11. KV_ACK
+    D-->>A: 12. 确认转给 1815e（不用于控制发送）
+    Note over A,SSD: 小于 128KB 的 IO 按分支方案一的方式读
 ```
 
 ## 附录 A 设计依据：每一处改动当初为什么这样改
