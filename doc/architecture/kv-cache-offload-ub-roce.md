@@ -208,4 +208,6 @@ incast 卡死、headroom 定容、PFC/DCQCN 分工、尾丢与重传的完整排
 从 ECN 标记到 PFC 暂停的反应时间分析、base 方案和快速检测的实测见
 `kv-cache-offload-ecn-pfc-reaction-analysis.md`；1815e 在途上限的每处改动、设计思路和最终参数见
 `kv-cache-offload-inflight-cap-design.md`，按时间顺序的实验过程和资源占用见
-`kv-cache-offload-inflight-cap-trials.md`。
+`kv-cache-offload-inflight-cap-trials.md`。多个 ASU 打少数 NPU 的场景（8 个 ASU、16 个端口、
+每个（NPU，ASU 端口）2 个 QP，打 1 个或 4 个 NPU）见这两个文档的第 9 节：打 1 个 NPU 时各种
+设置都是 95%–98%，打 4 个 NPU 时不开在途上限 57%、开在途上限 89%–91%。
