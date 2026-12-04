@@ -43,6 +43,10 @@ SCENARIOS = {
     "split-1mb": ["--incast-phases", "1MBx16"],
     "split-64kb": ["--incast-phases", "64KBx256"],
     "split-mixed": ["--incast-phases", "1MBx8,64KBx128"],
+    # One READ request header names a batch of 32 IOs: 32 x 72KB (2304KB), then 32 x 8KB (256KB)
+    # once the big batch completed; 4 such chains concurrently per (NPU, ASU port).
+    "batch32-mixed": ["--pri-high", "1", "--pri-low", "1", "--incast-phases", "2304KBx1,256KBx1",
+                      "--incast-count", "4", "--kv-batch-count", "32"],
 }
 
 
