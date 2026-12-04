@@ -179,6 +179,12 @@ public:
     bool KvSsdCycled() const;
     bool KvSsdCycleOpen(uint32_t requester, uint64_t bytes);
     void KvSsdCycleTick();
+    uint64_t m_kvIoSlotMinBytes{128 * 1024}; // an IO at least this long is read whole, in its flow's slot
+    Time m_kvIoSlotGap{0};               // large-IO slots: time between the slots of two flows; 0 = off
+    std::map<uint32_t, std::deque<uint64_t>> m_kvBigIoWait; // per requester: large IOs waiting for a slot
+    std::map<uint32_t, uint64_t> m_kvIoSlotUsed;            // per requester: the slot a large IO last started in
+    std::map<uint32_t, EventId> m_kvIoSlotEvent;            // per requester: the event that opens its next slot
+    void KvIoSlotStart(uint32_t requester);
     void KvFlowCycleSync();
     bool KvFlowSlotOpen(const KvPushTask& push, uint64_t bytes);
     void KvFlowCycleTick();

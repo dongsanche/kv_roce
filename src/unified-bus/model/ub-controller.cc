@@ -190,6 +190,21 @@ TypeId UbController::GetTypeId()
                           TimeValue(Time(0)),
                           MakeTimeAccessor(&UbController::m_kvSsdFlowCycle),
                           MakeTimeChecker())
+            .AddAttribute("KvIoSlotGap",
+                          "1815e large IOs by slot (with the paced SSD queue): time between the slots "
+                          "of two flows to one NPU. An IO of at least KvIoSlotMinBytes is handed to the "
+                          "SSD whole, at most one per slot of its flow; a flow's slot comes once per "
+                          "(line rate / KvInflightShareBps) gaps and its offset is this node's rank "
+                          "among the flows. 0 = off.",
+                          TimeValue(Time(0)),
+                          MakeTimeAccessor(&UbController::m_kvIoSlotGap),
+                          MakeTimeChecker())
+            .AddAttribute("KvIoSlotMinBytes",
+                          "1815e large IOs by slot: least IO length that is read whole in its flow's "
+                          "slot instead of unit by unit.",
+                          UintegerValue(128 * 1024),
+                          MakeUintegerAccessor(&UbController::m_kvIoSlotMinBytes),
+                          MakeUintegerChecker<uint64_t>())
             .AddAttribute("KvNodeLineRate",
                           "1815e node credit: most a node's sending rate may grow back to.",
                           DataRateValue(DataRate("200Gbps")),
@@ -1749,6 +1764,79 @@ UbController::KvSsdCycleOpen(uint32_t requester, uint64_t bytes)
 }
 
 void
+UbController::KvIoSlotStart(uint32_t requester)
+{
+    // Large IOs by slot: the flows to one NPU start their large IOs one after another, so the
+    // data of at most a few of them is on the way at the same time. This 1815e's flow has its
+    // slot once per round of (line rate / share) gaps, at its rank times the gap.
+    const auto lineIt = m_kvBigIoWait.find(requester);
+    if (lineIt == m_kvBigIoWait.end())
+    {
+        return;
+    }
+    // IOs that are gone leave the line.
+    while (!lineIt->second.empty() && m_kvPushTasks.find(lineIt->second.front()) == m_kvPushTasks.end())
+    {
+        lineIt->second.pop_front();
+    }
+    if (lineIt->second.empty())
+    {
+        m_kvBigIoWait.erase(lineIt);
+        return;
+    }
+    const int64_t gap = m_kvIoSlotGap.GetNanoSeconds();
+    const double flows =
+        std::max(1.0, std::round(static_cast<double>(m_kvNodeLineRate.GetBitRate()) /
+                                 static_cast<double>(std::max<uint64_t>(1, m_kvInflightShareBps.GetBitRate()))));
+    const int64_t round = static_cast<int64_t>(flows) * gap;
+    Ptr<Node> node = GetObject<Node>();
+    const int64_t rank = node != nullptr ? static_cast<int64_t>(node->GetId()) % static_cast<int64_t>(flows) : 0;
+    const int64_t now = Simulator::Now().GetNanoSeconds();
+    const int64_t slot = now / round;             // the round the clock is in
+    const int64_t start = slot * round + rank * gap; // when this flow's slot in it began
+    auto& event = m_kvIoSlotEvent[requester];
+    const uint64_t taskKey = lineIt->second.front();
+    const KvPushTask& push = m_kvPushTasks[taskKey];
+    const bool open = now >= start && m_kvIoSlotUsed[requester] != static_cast<uint64_t>(slot) &&
+                      m_kvSsdInflight + push.remaining <= m_kvSsdQueueBytes;
+    if (!open)
+    {
+        const int64_t next = now < start ? start : (slot + 1) * round + rank * gap;
+        if (!event.IsPending())
+        {
+            event = Simulator::Schedule(NanoSeconds(next - now), &UbController::KvIoSlotStart, this, requester);
+        }
+        return;
+    }
+    event = EventId();
+    lineIt->second.pop_front();
+    if (lineIt->second.empty())
+    {
+        m_kvBigIoWait.erase(lineIt);
+    }
+    m_kvIoSlotUsed[requester] = static_cast<uint64_t>(slot);
+    // The IO is read whole: every unit goes to the SSD now.
+    const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+    const uint64_t units = (push.remaining + unit - 1) / unit;
+    m_kvPushTasks[taskKey].readsLeft = static_cast<uint32_t>(units);
+    m_kvPushTasks[taskKey].unitsTotal = static_cast<uint32_t>(units);
+    m_kvPushTasks[taskKey].nextRead = static_cast<uint32_t>(units);
+    for (uint64_t unitIndex = 0; unitIndex < units; ++unitIndex)
+    {
+        KvSubmitReadUnit(taskKey, static_cast<uint32_t>(unitIndex));
+        m_kvSsdInflight += std::min(unit, push.remaining - unitIndex * unit);
+    }
+    // More large IOs wait: the next one is looked for at this flow's next slot.
+    if (m_kvBigIoWait.count(requester) != 0)
+    {
+        event = Simulator::Schedule(NanoSeconds((slot + 1) * round + rank * gap - now),
+                                    &UbController::KvIoSlotStart,
+                                    this,
+                                    requester);
+    }
+}
+
+void
 UbController::KvSsdCycleTick()
 {
     // The round ended on time: the reads held back by their requester's share go again.
@@ -2082,6 +2170,15 @@ UbController::SubmitKvRead(uint64_t taskKey)
     it->second.unitsTotal = it->second.readsLeft;
     if (KvSsdPaced())
     {
+        if (m_kvIoSlotGap > Time(0) && it->second.remaining >= m_kvIoSlotMinBytes)
+        {
+            // A large IO is read whole, in its flow's slot.
+            it->second.readsLeft = 0;
+            it->second.nextRead = 0;
+            m_kvBigIoWait[it->second.dstNode].push_back(taskKey);
+            KvIoSlotStart(it->second.dstNode);
+            return;
+        }
         // The IO waits for its share of the queue; KvSsdPump hands out its units.
         it->second.readsLeft = 0;
         it->second.nextRead = 0;
