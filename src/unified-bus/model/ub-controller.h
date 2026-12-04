@@ -163,6 +163,15 @@ public:
     Time KvBaseRtt(const KvNodeCc& state) const;
     DataRate m_kvInflightShareBps;      // in-flight cap: this 1815e's part of the NPU's port
     uint64_t m_kvInflightMarginBytes{0}; // in-flight cap: queued bytes the cap allows on top
+    Time m_kvFlowCycle{0};               // time division of the egress: length of one round; 0 = off
+    Time m_kvFlowCycleStart{NanoSeconds(-1)}; // start of the current round
+    uint64_t m_kvFlowCycleNo{0};         // number of the current round
+    std::map<uint32_t, std::pair<uint64_t, uint64_t>>
+        m_kvFlowUsed;                    // per requester: (round number, bytes pushed in it)
+    EventId m_kvFlowCycleEvent;          // pumps the pushes held back by the round's end
+    void KvFlowCycleSync();
+    bool KvFlowSlotOpen(const KvPushTask& push, uint64_t bytes);
+    void KvFlowCycleTick();
     Time m_kvRttBaseWindow;              // in-flight cap: window of the unloaded round trip
     void KvResizeNode(uint32_t requester);
     void OnKvCongestion(uint32_t requester);

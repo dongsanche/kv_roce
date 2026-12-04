@@ -331,6 +331,7 @@ SSD 模型本身没有改。
 | `KvSsdQueueBytes` | 1815e | 0 | 24MB | `--kv-ssd-queue` | 已交给 SSD、未推送的字节数上限；0 表示不限 |
 | `KvSsdReadAheadUnits` | 1815e | 0 | 64 | `--kv-read-ahead` | 一个 IO 同时在读或等推送的单元数；0 表示全部一次下发 |
 | `UbQueueManager::AlphaShift` | RoCE 交换机 | — | 3 | `--pfc-alpha-shift` | PFC 暂停阈值 = 剩余共享缓存 >> 3 |
+| `KvFlowCycle` | 1815e | 0（关闭） | 0 | `--kv-flow-cycle` | 出口按时间分：一圈的长度，一圈里每个 NPU 最多推送份额 × 一圈时间；打开后与当前方案打平（第 10 节） |
 
 和当前方案一起固定使用、没有改动的设置：
 
@@ -344,7 +345,7 @@ SSD 模型本身没有改。
 
 保持关闭的可选开关：`UB_KV_CC`（按 CNP 降速的方案 1）、`UB_KV_IPQCN`（RoCE 侧 IPQCN）、
 `UB_KV_FAST_DETECT`（1825 快速检测）、`UB_KV_INFLIGHT_GATE_SSD`（在提交 SSD 之前检查在途量，
-生成器参数 `--kv-inflight-gate-ssd`）。当前方案的结果都是在这些开关关闭下得到的。
+生成器参数 `--kv-inflight-gate-ssd`）、`KvFlowCycle`（1815e 出口按时间分，生成器参数 `--kv-flow-cycle`）。当前方案的结果都是在这些开关关闭下得到的。
 
 ## 6. 运行方法
 
@@ -458,6 +459,7 @@ python3.12 scratch/kv-offload-incast/run_ack_sweep.py --asu-count 8 --npu-count 
 | RoCE 侧 IPQCN（`UB_KV_IPQCN`） | PFC 暂停占比约 1%，吞吐没有提高 | 减少了暂停，但没有提高吞吐 |
 | 1825 快速检测（`UB_KV_FAST_DETECT`） | 多数组吞吐下降 13%–72% | 通知越密降速越狠，在途数据却没有变小 |
 | 在提交 SSD 之前检查在途量（`UB_KV_INFLIGHT_GATE_SSD`） | 8 个 ASU 打 4 个 NPU：余量 24KB 时 60G（7%），余量 232KB 时 153G（19%）；当前方案 734G | 在途量要覆盖 SSD 的访问时间和排队时间，每条流能同时读的单元太少 |
+| 1815e 出口按时间分，一圈 8µs（`KvFlowCycle`） | 8 个 ASU 打 4 个 NPU：737G，暂停 0 次；当前方案 734G | 和当前方案打平，64KB IO 的中位数延迟长 8.5%；保留为默认关闭的参数 |
 | 只调大交换机的暂停阈值 | 453 → 505G（57% → 63%），暂停仍占 30% | 发送端没有被限制，队列涨到阈值为止 |
 | 1825 接收缓冲 128MB | 983G | 需要几十 MB 缓冲；按流预留后 16MB 就能得到同样的结果 |
 | 每个 IO 预留固定字节数 | 581G | 一个 IO 在快发完之前一直占着满额预留，350 个 IO 就占满 16MB |

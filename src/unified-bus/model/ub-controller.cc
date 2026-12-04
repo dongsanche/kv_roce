@@ -171,6 +171,14 @@ TypeId UbController::GetTypeId()
                           TimeValue(MilliSeconds(1)),
                           MakeTimeAccessor(&UbController::m_kvRttBaseWindow),
                           MakeTimeChecker())
+            .AddAttribute("KvFlowCycle",
+                          "1815e egress by time (with UB_KV_INFLIGHT_CAP): length of one round in "
+                          "which every requester NPU may push KvInflightShareBps x cycle bytes. "
+                          "A requester that used its share waits for the next round, which starts "
+                          "early once every requester with data has used its share. 0 = off.",
+                          TimeValue(Time(0)),
+                          MakeTimeAccessor(&UbController::m_kvFlowCycle),
+                          MakeTimeChecker())
             .AddAttribute("KvNodeLineRate",
                           "1815e node credit: most a node's sending rate may grow back to.",
                           DataRateValue(DataRate("200Gbps")),
@@ -1709,6 +1717,89 @@ UbController::KvChargeUnit(const KvPushTask& push, uint64_t bytes)
 }
 
 void
+UbController::KvFlowCycleSync()
+{
+    // Brings the round counter up to the simulator time.
+    const int64_t cycle = m_kvFlowCycle.GetNanoSeconds();
+    if (cycle <= 0 || m_kvFlowCycleStart < Time(0))
+    {
+        return;
+    }
+    const int64_t gone = (Simulator::Now() - m_kvFlowCycleStart).GetNanoSeconds();
+    const uint64_t rounds = static_cast<uint64_t>(gone / cycle);
+    if (rounds > 0)
+    {
+        m_kvFlowCycleStart += NanoSeconds(rounds * cycle);
+        m_kvFlowCycleNo += rounds;
+    }
+}
+
+void
+UbController::KvFlowCycleTick()
+{
+    // The round ended on time: the pushes held back by their requester's share go again.
+    KvFlowCycleSync();
+    KvPumpStarved();
+}
+
+bool
+UbController::KvFlowSlotOpen(const KvPushTask& push, uint64_t bytes)
+{
+    // Time division of the egress: in one round a requester may push what its share carries in a
+    // round. Its share is not reserved: once every requester with data has pushed its share the
+    // next round starts at once.
+    const int64_t cycle = m_kvFlowCycle.GetNanoSeconds();
+    if (cycle <= 0)
+    {
+        return true;
+    }
+    const Time now = Simulator::Now();
+    if (m_kvFlowCycleStart < Time(0))
+    {
+        m_kvFlowCycleStart = now;
+    }
+    else
+    {
+        KvFlowCycleSync();
+    }
+    const uint64_t budget =
+        static_cast<uint64_t>(m_kvInflightShareBps.GetBitRate() * 1e-9 * static_cast<double>(cycle) / 8.0);
+    auto used = m_kvFlowUsed.find(push.dstNode);
+    if (used == m_kvFlowUsed.end() || used->second.first != m_kvFlowCycleNo)
+    {
+        used = m_kvFlowUsed.insert_or_assign(push.dstNode, std::make_pair(m_kvFlowCycleNo, 0)).first;
+    }
+    if (used->second.second + bytes <= budget)
+    {
+        return true;
+    }
+    // Out of its share: a new round only if nobody with data still has some.
+    for (const auto& task : m_kvPushTasks)
+    {
+        const KvPushTask& other = task.second;
+        if (other.ready.empty() && other.readsLeft == 0 && other.nextRead >= other.unitsTotal)
+        {
+            continue;
+        }
+        const auto o = m_kvFlowUsed.find(other.dstNode);
+        if (o == m_kvFlowUsed.end() || o->second.first != m_kvFlowCycleNo || o->second.second < budget)
+        {
+            // Someone may still push: this IO waits for the end of the round.
+            if (!m_kvFlowCycleEvent.IsPending())
+            {
+                m_kvFlowCycleEvent = Simulator::Schedule(m_kvFlowCycleStart + m_kvFlowCycle - now,
+                                                         &UbController::KvFlowCycleTick, this);
+            }
+            return false;
+        }
+    }
+    m_kvFlowCycleStart = now;
+    ++m_kvFlowCycleNo;
+    used->second = std::make_pair(m_kvFlowCycleNo, 0);
+    return true;
+}
+
+void
 UbController::KvUnchargeUnit(const KvPushTask& push, uint64_t bytes)
 {
     // The mirror of KvChargeUnit, for a unit that was charged at the SSD and is dropped before
@@ -2173,12 +2264,21 @@ UbController::PumpKvPush(uint64_t taskKey)
                     KvStarve(taskKey);
                     return;
                 }
+                if (!KvFlowSlotOpen(push, left))
+                {
+                    KvStarve(taskKey); // pumped again when its requester's share of the round is free
+                    return;
+                }
                 if (!KvChargeUnit(push, left))
                 {
                     KvStarve(taskKey); // pumped again when credit comes back
                     return;
                 }
                 m_kvUnitCharged = true;
+                if (m_kvFlowCycle > Time(0))
+                {
+                    m_kvFlowUsed[push.dstNode] = {m_kvFlowCycleNo, m_kvFlowUsed[push.dstNode].second + left};
+                }
             }
             push.unitCharged = true;
             if (m_kvNodeCredit)
