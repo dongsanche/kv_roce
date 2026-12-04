@@ -449,3 +449,18 @@ python3.12 scratch/kv-offload-incast/run_ack_sweep.py --asu-count 8 --npu-count 
   246（31%），64KB IO 的 p99 从 11.2ms 升到 13.6ms。
 
 生成器打开在途上限时默认写 2MB，不打开时仍是 16MB；`--kv-rx-buffers` 可以指定其他值。
+
+### 9.5 把交换机的 PFC 阈值调大
+
+交换机的 PFC 阈值是动态的：`剩余共享缓存 >> AlphaShift`。默认 `AlphaShift` 7，缓存池 12MB 基本空闲时
+阈值是 96KB；5 是 384KB；3 是 1.5MB（负载下实测 0.76–1.1MB）。8 个 ASU 打 4 个 NPU、1MB 和 64KB
+混合、种子 1：
+
+| 设置 | `AlphaShift` 7 | `AlphaShift` 5 | `AlphaShift` 3 |
+|---|---|---|---|
+| 在途上限打开 | 727（91%），PFC 暂停 10%，22427 次 | 734（92%），0%，21 次 | 734（92%），0%，0 次 |
+| 在途上限关闭 | 453（57%），33%，51403 次 | 没有跑 | 505（63%），30%，38586 次 |
+
+阈值调大只对在途上限有用：每条流最多 7 个单元在途，一个 NPU 口上 8 条流合计最多 224KB，低于 384KB
+的阈值。不开在途上限时队列会涨到阈值为止，阈值调大后暂停仍占端口时间的 30%。说明见
+`kv-cache-offload-ecn-pfc-reaction-analysis.md` 3.6 节。
