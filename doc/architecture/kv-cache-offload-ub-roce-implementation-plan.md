@@ -23,7 +23,12 @@
 | RDMA write 硬件 ack | 完成 | NPU 每收一个 `KV_DATA` 帧回 `KV_ACK`，1825 转给 1815e，1815e 据此归还该帧的信用 |
 | SSD 模型 | 完成 | `UbSsd`：每盘多通道 + 带宽服务器，见 `asu-ssd-storage-model.md` |
 | PFC 反压 | 完成 | `UB_KV_PFC_BP`：1825 被 PAUSE 时扣住 CBFC 信用并停 doorbell，反压传回 ASU |
-| 方案 1（`UB_KV_CC`） | 完成，默认不开 | NPU 回 CNP，1825 按 QP 最近转发量调整 1815e 的信用 |
+| 方案 1（`UB_KV_CC`） | 完成，默认不开 | NPU 回 CNP，1825 按 QP 最近转发量调整 1815e 的信用；实测没有吞吐收益（分析文档第 7 节） |
+| 1825 快速检测（`UB_KV_FAST_DETECT`） | 完成，默认不开 | 1825 按 RoCE 口排队长度提前通知 1815e；实测没有吞吐收益（分析文档第 6、7 节） |
+| RoCE 侧 IPQCN（`UB_KV_IPQCN`） | 完成，默认不开 | 1825 按 RoCE 侧 CNP 定速；PFC 暂停占比约 1%，吞吐没有提高 |
+| 1815e 在途上限（`UB_KV_INFLIGHT_CAP`） | 完成，默认不开 | 每条流发往一个 NPU 的在途数据不超过 份额 × 基准往返 + 余量；大 IO 也计入；等待的 IO 轮流取用 |
+| 1825 按流预留接收缓冲 | 完成 | `KvWqeReserveBytes`：打开在途上限后每条流最多预留约 56KB，缓冲保持 16MB |
+| 1815e 的 SSD 队列 | 完成 | `KvSsdQueueBytes` 24MB、按请求方轮流提交、每个 IO 预读 64 个单元 |
 | 多优先级隔离 | 未做 | 当前负载只有按 ASU 分组的两个 VL，没有 QP→VL 的优先级映射 |
 
 ## 2. 当前默认配置（KV-push）
@@ -37,6 +42,20 @@ python3.12 ./ns3 run --no-build 'scratch/ub-quick-example --case-path=<CASE>'
 
 生成器的 `--kv-proto` 默认值仍是 `urma`，跑当前方案时必须显式写 `--kv-proto push`。
 
+吞吐最高的设置是在上面的命令里再加 `--kv-inflight-cap`（1815e 在途上限：份额 50Gbps、余量 24KB、
+SSD 队列 24MB、预读 64 个单元；1825 按流预留约 56KB）。8 个 NPU、每个（NPU，ASU 端口）
+`1MBx8,64KBx128` 的负载下，窗口吞吐是：
+
+| 场景 | 在途上限 | 不开在途上限 |
+|---|---|---|
+| 大小 IO 混合、共用 VL | 1179G（74%） | 571G（36%） |
+| 大小 IO 混合、分 VL | 1162G（73%） | 576G（36%） |
+| 纯 1MB、分 VL | 1227G（77%） | 838G（52%） |
+| 纯 1MB、共用 VL | 1318G（82%） | 710G（44%） |
+
+都是种子 1、零丢包；在途上限下 PFC 暂停占 1825 端口时间的 0%，不开时是 17%–53%。
+完整过程见 `kv-cache-offload-inflight-cap-trials.md`。
+
 ## 3. 剩余工作
 
 - [ ] 1825 的 RoCE 口选择：现在按（ASU IP, NPU IP, QPN, VL, 1825 IP）静态哈希，QP 少时两口不均。
@@ -44,6 +63,10 @@ python3.12 ./ns3 run --no-build 'scratch/ub-quick-example --case-path=<CASE>'
 - [ ] 多优先级：QP→VL 映射与高优先级流在 incast 下的延迟保证。
 - [ ] 显式打开 `KvReReadEnabled`（默认关闭）与 1815e 请求队列同时使用时的回归。
 - [ ] 单测：`KV_ACK` 路径（NPU→1825→1815e）和信用归还目前只靠端到端 case 验证，没有单元测试。
+- [ ] 在途上限、1825 按流预留、1815e 的 SSD 队列都只靠端到端 case 验证；`KvSsdQueueBytes` 的
+  轮转和额度归还没有单元测试。
+- [ ] 在途上限的余量上限由 PFC 阈值决定（32KB 时 PFC 占 4%），阈值或拓扑变化时需要重新扫描。
+- [ ] 在途上限是否作为生成器的默认值：目前是可选开关，默认不开。
 
 ## 4. 证据计划
 
