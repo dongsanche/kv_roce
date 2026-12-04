@@ -657,6 +657,16 @@ private:
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
 
+    ns3::GlobalValue g_kv_inflight_gate_ssd =
+        ns3::GlobalValue("UB_KV_INFLIGHT_GATE_SSD",
+                         "KV-push in-flight cap taken at the SSD: with UB_KV_INFLIGHT_CAP a unit "
+                         "takes its in-flight credit when the 1815e hands it to the SSD, not when "
+                         "it is read back and pushed, so the SSD reads a unit only when its flow "
+                         "has room for it. The credit then covers the SSD access time too, so "
+                         "KvInflightMarginBytes has to be sized for it. Needs the paced SSD queue.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
     ns3::GlobalValue g_kv_fast_detect =
         ns3::GlobalValue("UB_KV_FAST_DETECT",
                          "KV-push fast congestion detection on the 1825: per destination NPU the 1825 "

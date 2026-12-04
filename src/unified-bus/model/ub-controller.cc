@@ -1480,6 +1480,17 @@ UbController::KvInflightCapEnabled()
     return enabled;
 }
 
+bool
+UbController::KvInflightGateSsd()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return KvInflightCapEnabled() && GlobalValue::GetValueByNameFailSafe("UB_KV_INFLIGHT_GATE_SSD", on) &&
+               on.Get();
+    }();
+    return enabled;
+}
+
 Time
 UbController::KvBaseRtt(const KvNodeCc& state) const
 {
@@ -1698,6 +1709,26 @@ UbController::KvChargeUnit(const KvPushTask& push, uint64_t bytes)
 }
 
 void
+UbController::KvUnchargeUnit(const KvPushTask& push, uint64_t bytes)
+{
+    // The mirror of KvChargeUnit, for a unit that was charged at the SSD and is dropped before
+    // it is pushed (no data leaves, so no ack will give the credit back).
+    const bool bigIo = KvIsBig(push.dstNode, push.wqeLength);
+    if (!(bigIo && m_kvNodeCredit))
+    {
+        KvChainFree(KvChainKey(push.dstNode, push.qpn)) += static_cast<int64_t>(bytes);
+    }
+    if (m_kvChainGranularity == KV_CHAIN_QP)
+    {
+        KvNodeFree(push.dstNode) += static_cast<int64_t>(bytes);
+    }
+    if (bigIo)
+    {
+        KvBigFree() += static_cast<int64_t>(bytes);
+    }
+}
+
+void
 UbController::KvReturnCredit(const KvAckRecord& record, uint64_t bytes)
 {
     // The requester's NIC took the data: its credit is free again, from the requester's chain
@@ -1777,6 +1808,10 @@ UbController::OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes)
     }
     if (freed)
     {
+        if (KvInflightGateSsd() && !m_kvSsdWait.empty())
+        {
+            KvSsdPump(); // in-flight gate at the SSD: a unit's credit is back, the SSD may read
+        }
         KvDequeue();
     }}
 
@@ -1847,6 +1882,13 @@ UbController::SubmitKvRead(uint64_t taskKey)
     if (it == m_kvPushTasks.end())
     {
         return;
+    }
+    if (KvInflightGateSsd() && it->second.unitsPrecharged > 0)
+    {
+        // A unit the old read charged at the SSD and never pushed has no ack to free it.
+        const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
+        KvUnchargeUnit(it->second, it->second.unitsPrecharged * unit);
+        it->second.unitsPrecharged = 0;
     }
     it->second.ready.clear();
     it->second.unitsPushed = 0;
@@ -1950,12 +1992,27 @@ UbController::KvSsdPump()
             KvPushTask& push = m_kvPushTasks[taskKey];
             if (push.readsLeft + push.ready.size() < ahead)
             {
-                KvSubmitReadUnit(taskKey, push.nextRead++);
-                ++push.readsLeft;
-                m_kvSsdInflight +=
-                    std::min(unit, push.remaining - static_cast<uint64_t>(push.nextRead - 1) * unit);
-                m_kvSsdCursor = it->first;
-                progress = true;
+                const uint64_t unitBytes =
+                    std::min(unit, push.remaining - static_cast<uint64_t>(push.nextRead) * unit);
+                // In-flight gate at the SSD: the unit takes its flow's in-flight credit here and
+                // holds it until its data is acknowledged. No room: the IO stays in its line and
+                // the next requester is tried; the credit of an ack brings the pump back.
+                if (KvInflightGateSsd() && !KvChargeUnit(push, unitBytes))
+                {
+                    // not this time
+                }
+                else
+                {
+                    KvSubmitReadUnit(taskKey, push.nextRead++);
+                    ++push.readsLeft;
+                    if (KvInflightGateSsd())
+                    {
+                        ++push.unitsPrecharged;
+                    }
+                    m_kvSsdInflight += unitBytes;
+                    m_kvSsdCursor = it->first;
+                    progress = true;
+                }
             }
             // Its read-ahead is out: behind the requester's other IOs.
             line.push_back(taskKey);
@@ -2100,20 +2157,29 @@ UbController::PumpKvPush(uint64_t taskKey)
         // Per-unit charging: the unit takes its credit once, when it first reaches the head.
         if (KvPerUnit() && !push.unitCharged)
         {
-            // In-flight cap: a unit that comes back from the SSD while other IOs wait for the
-            // cap goes behind them instead of taking the credit they wait for.
-            if (KvInflightCapEnabled() && !m_kvPumpFront && !m_kvStarved.empty() &&
-                m_kvStarved.front() != taskKey)
+            if (KvInflightGateSsd() && push.unitsPrecharged > 0)
             {
-                KvStarve(taskKey);
-                return;
+                // Charged when it was handed to the SSD: the unit takes no credit again.
+                --push.unitsPrecharged;
+                m_kvUnitCharged = true;
             }
-            if (!KvChargeUnit(push, left))
+            else
             {
-                KvStarve(taskKey); // pumped again when credit comes back
-                return;
+                // In-flight cap: a unit that comes back from the SSD while other IOs wait for the
+                // cap goes behind them instead of taking the credit they wait for.
+                if (KvInflightCapEnabled() && !m_kvPumpFront && !m_kvStarved.empty() &&
+                    m_kvStarved.front() != taskKey)
+                {
+                    KvStarve(taskKey);
+                    return;
+                }
+                if (!KvChargeUnit(push, left))
+                {
+                    KvStarve(taskKey); // pumped again when credit comes back
+                    return;
+                }
+                m_kvUnitCharged = true;
             }
-            m_kvUnitCharged = true;
             push.unitCharged = true;
             if (m_kvNodeCredit)
             {

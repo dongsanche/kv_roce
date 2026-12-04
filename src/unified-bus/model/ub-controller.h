@@ -70,6 +70,8 @@ public:
         // back (the IO's units are not merged).
         std::deque<std::pair<uint64_t, uint64_t>> ready;
         bool unitCharged{false}; // KvChargePerUnit: the head ready unit holds its credit
+        uint32_t unitsPrecharged{0}; // in-flight gate at the SSD: units handed to the SSD with
+                                     // their credit taken, not pushed yet
         std::map<uint32_t, Time> unitTimes; // KvNodeCredit: unit start -> when its credit was taken
         uint32_t unitsTotal{0};  // SSD units of the current read of this IO
         uint32_t unitsPushed{0}; // units pushed to the fabric
@@ -156,6 +158,7 @@ public:
     // the in-flight cap KvInflightShareBps * unloaded round trip + KvInflightMarginBytes.
     uint64_t KvNodeCreditTotal(uint32_t requester) const;
     static bool KvInflightCapEnabled();
+    static bool KvInflightGateSsd();
     void KvRttSample(uint32_t requester, Time rtt);
     Time KvBaseRtt(const KvNodeCc& state) const;
     DataRate m_kvInflightShareBps;      // in-flight cap: this 1815e's part of the NPU's port
@@ -176,6 +179,7 @@ public:
     uint64_t KvStartCredit(const KvReq& req) const;
     // KvChargePerUnit: take one unit's credit for a push; false = the credit is short right now.
     bool KvChargeUnit(const KvPushTask& push, uint64_t bytes);
+    void KvUnchargeUnit(const KvPushTask& push, uint64_t bytes);
     void KvPumpStarved();
     void KvEnqueue(const KvReq& req);
     void KvStartRead(const KvReq& req);

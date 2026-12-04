@@ -174,6 +174,7 @@ global UB_KV_CC "{kv_cc}"
 global UB_KV_IPQCN "{kv_ipqcn}"
 global UB_KV_NODE_CREDIT "{kv_node_credit}"
 global UB_KV_INFLIGHT_CAP "{kv_inflight_cap}"
+global UB_KV_INFLIGHT_GATE_SSD "{kv_inflight_gate_ssd}"
 default ns3::UbController::KvInflightShareBps "{kv_inflight_share}"
 default ns3::UbController::KvInflightMarginBytes "{kv_inflight_margin}"
 default ns3::UbDpu::KvWqeReserveBytes "{kv_wqe_reserve}"
@@ -626,6 +627,10 @@ def main(argv):
     p.add_argument("--kv-ssd-queue", default="24MB",
                    help="in-flight cap: bytes of a 1815e's IOs handed to the SSD or back but not "
                         "pushed yet at most; IOs go to the SSD round robin over requesters")
+    p.add_argument("--kv-inflight-gate-ssd", action="store_true",
+                   help="take the in-flight credit when a unit is handed to the SSD, so the SSD "
+                        "reads a unit only when its flow has room (with --kv-inflight-cap); the "
+                        "credit then covers the SSD access time, raise --kv-inflight-margin")
     p.add_argument("--kv-inflight-margin", default="24KB",
                    help="in-flight cap: bytes on the way to an NPU beyond share * round trip")
     p.add_argument("--kv-fast-detect", action="store_true",
@@ -993,6 +998,7 @@ def main(argv):
                                                   kv_credit_grow=parse_bytes(args.kv_credit_grow),
                                                   kv_node_credit="true" if args.kv_node_credit else "false",
                                                   kv_inflight_cap="true" if args.kv_inflight_cap else "false",
+                                                  kv_inflight_gate_ssd="true" if args.kv_inflight_gate_ssd else "false",
                                                   kv_inflight_share=args.kv_inflight_share,
                                                   kv_inflight_margin=parse_bytes(args.kv_inflight_margin),
                                                   kv_wqe_reserve=(wqe_reserve if args.kv_inflight_cap
