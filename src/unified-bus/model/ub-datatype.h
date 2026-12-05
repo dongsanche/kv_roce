@@ -480,6 +480,13 @@ enum class KvOpcode : uint8_t {
                      // 1815e with the same frame, and the 1815e frees that frame's credit only then.
 };
 constexpr uint32_t UB_KV_CREDIT_GLOBAL = 0xFFFFFFFFu;
+// KV_ACK from the 1825 to a 1815e (UB_KV_ACK_CREDIT): kvAddr carries the 1825's word about the
+// requester: how many 1815es are sending to it, whether the way to it is congested, and how
+// full its port ran (sixteenths of its line rate, 0-16).
+constexpr uint64_t UB_KV_ACK_SENDERS_MASK = 0xFFFFu;
+constexpr uint64_t UB_KV_ACK_CONGESTED = 1ull << 16;
+constexpr uint64_t UB_KV_ACK_FULL_SHIFT = 17;
+constexpr uint64_t UB_KV_ACK_FULL_MASK = 0x1Full << UB_KV_ACK_FULL_SHIFT;
 constexpr uint32_t UB_KV_CREDIT_NODE = 0xFFFFFFFEu;
 constexpr uint8_t UB_CTPH_NLP_COMPACT_TAH = 0x0;
 constexpr uint8_t UB_CTPH_NLP_UPI32_EID128_TAH = 0x1;

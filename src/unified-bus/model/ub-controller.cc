@@ -171,6 +171,40 @@ TypeId UbController::GetTypeId()
                           TimeValue(MilliSeconds(1)),
                           MakeTimeAccessor(&UbController::m_kvRttBaseWindow),
                           MakeTimeChecker())
+            .AddAttribute("KvAckPortBps",
+                          "1815e ack credit (UB_KV_ACK_CREDIT): the requester's port rate, shared "
+                          "by the 1815es that send to it.",
+                          DataRateValue(DataRate("200Gbps")),
+                          MakeDataRateAccessor(&UbController::m_kvAckPortBps),
+                          MakeDataRateChecker())
+            .AddAttribute("KvAckAlphaInit",
+                          "1815e ack credit: alpha until the first growth, and the least it is cut to.",
+                          DoubleValue(1.0 / 256.0),
+                          MakeDoubleAccessor(&UbController::m_kvAckAlphaInit),
+                          MakeDoubleChecker<double>(0.0, 1.0))
+            .AddAttribute("KvAckAlphaGrow",
+                          "1815e ack credit: alpha is multiplied by this every KvAckAlphaTimer "
+                          "without congestion, up to 1.",
+                          DoubleValue(2.0),
+                          MakeDoubleAccessor(&UbController::m_kvAckAlphaGrow),
+                          MakeDoubleChecker<double>(1.0))
+            .AddAttribute("KvAckAlphaTimer",
+                          "1815e ack credit: time between two growths of alpha.",
+                          TimeValue(MilliSeconds(1)),
+                          MakeTimeAccessor(&UbController::m_kvAckAlphaTimer),
+                          MakeTimeChecker())
+            .AddAttribute("KvAckTimeout",
+                          "1815e ack credit: units of a requester are in flight and none was "
+                          "acknowledged for this long: the way to the requester is congested.",
+                          TimeValue(MicroSeconds(5)),
+                          MakeTimeAccessor(&UbController::m_kvAckTimeout),
+                          MakeTimeChecker())
+            .AddAttribute("KvAckGrowUtilization",
+                          "1815e ack credit: alpha grows only while the requester's port ran "
+                          "below this many sixteenths of its line rate (16 = always).",
+                          UintegerValue(15),
+                          MakeUintegerAccessor(&UbController::m_kvAckGrowUtilization),
+                          MakeUintegerChecker<uint64_t>(0, 16))
             .AddAttribute("KvFlowCycle",
                           "1815e egress by time (with UB_KV_INFLIGHT_CAP): length of one round in "
                           "which every requester NPU may push KvInflightShareBps x cycle bytes, in whole "
@@ -319,6 +353,8 @@ UbController::DoDispose()
     for (auto& entry : m_kvNodeCc)
     {
         entry.second.increaseEvent.Cancel();
+        entry.second.ackCheckEvent.Cancel();
+        entry.second.ackGrowEvent.Cancel();
     }
     m_kvNodeCc.clear();
     m_kvChains.clear();
@@ -1131,7 +1167,7 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
     case KvOpcode::KV_ACK:
         // The 1825 forwarded a push frame as an RDMA write and the requester's NIC acknowledged
         // it: the credit of those bytes is free again.
-        OnKvAck(kv.GetTaskId(), kv.GetOffset(), kv.GetLength());
+        OnKvAck(kv.GetTaskId(), kv.GetOffset(), kv.GetLength(), kv.GetKvAddr());
         break;
     default:
         break;
@@ -1515,6 +1551,17 @@ UbController::KvInflightCapEnabled()
 }
 
 bool
+UbController::KvAckCreditEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return KvInflightCapEnabled() && GlobalValue::GetValueByNameFailSafe("UB_KV_ACK_CREDIT", on) &&
+               on.Get();
+    }();
+    return enabled;
+}
+
+bool
 UbController::KvInflightGateSsd()
 {
     static const bool enabled = []() {
@@ -1566,6 +1613,21 @@ UbController::KvNodeCreditTotal(uint32_t requester) const
         return m_kvCcCreditBaseBytes + KvCurCredit(requester);
     }
     const auto it = m_kvNodeCc.find(requester);
+    if (KvAckCreditEnabled())
+    {
+        // The node credit formula, rate / 8 * KvNandCycle * alpha / 2: the round trip of its
+        // first factor cancels against the second. The rate is the requester's port shared by
+        // the 1815es the 1825 reports as sending to it.
+        const uint32_t senders = it != m_kvNodeCc.end() ? it->second.ackSenders : 0;
+        const double share = static_cast<double>(senders > 0
+                                                     ? m_kvAckPortBps.GetBitRate() / senders
+                                                     : m_kvInflightShareBps.GetBitRate());
+        const double alpha = it != m_kvNodeCc.end() ? it->second.ackAlpha : m_kvAckAlphaInit;
+        const double sized = share / 8.0 * m_kvNandCycle.GetSeconds() * alpha / 2.0;
+        const uint64_t curcredit =
+            std::min<uint64_t>(static_cast<uint64_t>(sized), m_kvCcMaxCreditBytes);
+        return m_kvCcCreditBaseBytes + curcredit;
+    }
     const Time rtt = it != m_kvNodeCc.end() ? KvBaseRtt(it->second) : m_kvNodeInitRtt;
     const double bytes =
         static_cast<double>(m_kvInflightShareBps.GetBitRate()) * rtt.GetSeconds() / 8.0;
@@ -2010,11 +2072,12 @@ UbController::KvReturnCredit(const KvAckRecord& record, uint64_t bytes)
 }
 
 void
-UbController::OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes)
+UbController::OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes, uint64_t word)
 {
     // The ack names one pushed frame by its start within the request; the record of the IO
     // that holds that byte frees the frame's credit once.
     bool freed = false;
+    bool infoTaken = false;
     const auto range = m_kvAckByTask.equal_range(taskId);
     for (auto it = range.first; it != range.second;)
     {
@@ -2056,6 +2119,18 @@ UbController::OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes)
                     }
                 }
             }
+            if (KvAckCreditEnabled())
+            {
+                KvNodeCc& state = m_kvNodeCc[record->second.client];
+                state.ackInflight = state.ackInflight > frameBytes ? state.ackInflight - frameBytes : 0;
+                state.ackLastAck = Simulator::Now();
+            }
+            if (KvAckCreditEnabled() && !infoTaken)
+            {
+                // The 1825's word is about the requester, the same for every frame of the ack.
+                infoTaken = true;
+                KvAckInfo(record->second.client, word);
+            }
             KvReturnCredit(record->second, frameBytes);
             record->second.releasedBytes += frameBytes;
             freed = true;
@@ -2076,6 +2151,134 @@ UbController::OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes)
         }
         KvDequeue();
     }}
+
+void
+UbController::KvAckInfo(uint32_t requester, uint64_t word)
+{
+    // The word of an ack: the 1815es the 1825 sees sending to the requester size the rate; a
+    // congested word cuts alpha, any other lets it grow again after KvAckAlphaTimer.
+    KvNodeCc& state = m_kvNodeCc[requester];
+    const uint32_t senders = static_cast<uint32_t>(word & UB_KV_ACK_SENDERS_MASK);
+    if (senders > 0 && senders != state.ackSenders)
+    {
+        state.ackSenders = senders;
+        KvResizeNode(requester);
+        KvAckCreditLog(requester, "senders");
+    }
+    if (word & UB_KV_ACK_CONGESTED)
+    {
+        KvAckCongestion(requester);
+        return;
+    }
+    // Credit is worth more only while the requester's port still has room: at or above
+    // KvAckGrowUtilization (sixteenths of its line rate) alpha stays where it is.
+    const uint32_t full = static_cast<uint32_t>((word & UB_KV_ACK_FULL_MASK) >> UB_KV_ACK_FULL_SHIFT);
+    if (full > m_kvAckGrowUtilization)
+    {
+        if (state.ackGrowEvent.IsPending())
+        {
+            Simulator::Cancel(state.ackGrowEvent);
+            state.ackGrowEvent = EventId();
+        }
+        return;
+    }
+    if (!state.ackGrowEvent.IsPending() && state.ackAlpha < 1.0)
+    {
+        state.ackGrowEvent =
+            Simulator::Schedule(m_kvAckAlphaTimer, &UbController::KvAckGrow, this, requester);
+    }
+}
+
+void
+UbController::KvAckCongestion(uint32_t requester)
+{
+    KvNodeCc& state = m_kvNodeCc[requester];
+    if (state.ackGrowEvent.IsPending())
+    {
+        Simulator::Cancel(state.ackGrowEvent);
+        state.ackGrowEvent = EventId();
+    }
+    const Time now = Simulator::Now();
+    // However the congestion is reported, the reports within KvNodeCnpPeriod count as one.
+    if (!state.ackLastCut.IsZero() && now - state.ackLastCut < m_kvNodeCnpPeriod)
+    {
+        return;
+    }
+    state.ackLastCut = now;
+    const double alpha = std::max(state.ackAlpha / 2.0, m_kvAckAlphaInit);
+    if (alpha != state.ackAlpha)
+    {
+        state.ackAlpha = alpha;
+        KvResizeNode(requester);
+        KvAckCreditLog(requester, "cut");
+    }
+    else
+    {
+        KvAckCreditLog(requester, "congested"); // already at the least alpha
+    }
+}
+
+void
+UbController::KvAckCreditLog(uint32_t requester, const char* event)
+{
+    const auto it = m_kvNodeCc.find(requester);
+    if (it == m_kvNodeCc.end())
+    {
+        return;
+    }
+    utils::UbUtils::KvAckCreditNotify(GetObject<Node>()->GetId(),
+                                      requester,
+                                      event,
+                                      it->second.ackSenders,
+                                      static_cast<uint32_t>(std::lround(1.0 / it->second.ackAlpha)),
+                                      it->second.ackInflight,
+                                      KvNodeCreditTotal(requester));
+}
+
+void
+UbController::KvAckCheck(uint32_t requester)
+{
+    const auto it = m_kvNodeCc.find(requester);
+    if (it == m_kvNodeCc.end())
+    {
+        return;
+    }
+    KvNodeCc& state = it->second;
+    state.ackCheckEvent = EventId();
+    if (state.ackInflight == 0)
+    {
+        return;
+    }
+    // Units are on the way and none was acknowledged for a round trip's worth of time: the 1825
+    // has nothing to send back, which is the congestion its word cannot report.
+    if (Simulator::Now() - state.ackLastAck >= m_kvAckTimeout)
+    {
+        KvAckCongestion(requester);
+    }
+    state.ackCheckEvent =
+        Simulator::Schedule(m_kvAckTimeout, &UbController::KvAckCheck, this, requester);
+}
+
+void
+UbController::KvAckGrow(uint32_t requester)
+{
+    const auto it = m_kvNodeCc.find(requester);
+    if (it == m_kvNodeCc.end())
+    {
+        return;
+    }
+    KvNodeCc& state = it->second;
+    state.ackGrowEvent = EventId();
+    state.ackAlpha = std::min(1.0, state.ackAlpha * m_kvAckAlphaGrow);
+    KvResizeNode(requester);
+    KvAckCreditLog(requester, "grow");
+    // An idle requester stops growing: it starts again from the first ack of its next units.
+    if (state.ackAlpha < 1.0 && state.ackInflight > 0)
+    {
+        state.ackGrowEvent =
+            Simulator::Schedule(m_kvAckAlphaTimer, &UbController::KvAckGrow, this, requester);
+    }
+}
 
 void
 UbController::KvQueueCheck()
@@ -2494,6 +2697,28 @@ UbController::PumpKvPush(uint64_t taskKey)
             {
                 push.unitTimes[static_cast<uint32_t>(from)] = Simulator::Now();
                 m_kvNodeCc[push.dstNode].bytesSinceCut += left;
+            }
+            if (KvAckCreditEnabled())
+            {
+                KvNodeCc& state = m_kvNodeCc[push.dstNode];
+                if (state.ackInflight == 0)
+                {
+                    if (state.ackAlpha != m_kvAckAlphaInit &&
+                        Simulator::Now() - state.ackLastAck > m_kvAckAlphaTimer)
+                    {
+                        // Idle since the last growth: the next units start from the least alpha.
+                        state.ackAlpha = m_kvAckAlphaInit;
+                        KvResizeNode(push.dstNode);
+                        KvAckCreditLog(push.dstNode, "idle");
+                    }
+                    state.ackLastAck = Simulator::Now(); // the unit's own round trip is not late
+                    if (!state.ackCheckEvent.IsPending())
+                    {
+                        state.ackCheckEvent = Simulator::Schedule(m_kvAckTimeout, &UbController::KvAckCheck,
+                                                                  this, push.dstNode);
+                    }
+                }
+                state.ackInflight += left;
             }
         }
         while (left > 0)

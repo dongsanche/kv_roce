@@ -249,7 +249,34 @@ class UbDpu : public UbSwitch
         uint32_t taskId{0}; // of the acknowledged data frame
         uint32_t offset{0};
         uint32_t bytes{0};
+        uint32_t requester{0}; // the NPU that acknowledged
+        uint64_t word{0};      // what the 1825 reports about the requester in this ack
     };
+    // Ack credit (UB_KV_ACK_CREDIT): the 1825 sends no signal of its own. Each ack carries what
+    // the 1825 sees of the requester: the 1815es that sent to it in the last KvAckActiveHold, how
+    // full its port ran over KvAckRateWindow (bytes forwarded at KvNpuLineRate, in sixteenths),
+    // and whether the way to it is congested: the smoothed excess forward-to-ack delay of its
+    // frames as bytes at KvNpuLineRate is above KvAckQueueBytes, or RoCE PFC holds frames of it.
+    struct KvAckState
+    {
+        std::map<uint32_t, int64_t> senders; // 1815e -> when its last data frame went out (ns)
+        std::array<uint64_t, KV_WINDOW_SLICES> window{}; // bytes forwarded to the requester
+        Time windowStart{0};
+        Time windowFrom{0};  // the window is whole from windowFrom + KvAckRateWindow on
+        std::deque<int64_t> sentAt; // send time (ns) of the frames on their way to the requester
+        int64_t baseNs{0};          // least forward-to-ack delay of the current KvRttBaseWindow
+        int64_t prevBaseNs{0};      // ... and of the previous one
+        int64_t baseStart{0};
+        bool baseKnown{false};
+        double smoothNs{0}; // smoothed excess of the delay over the least one (ns)
+    };
+    static bool KvAckCreditEnabled();
+    uint64_t KvAckWord(uint32_t requester); // brought up to date by the ack just received
+    std::map<uint32_t, KvAckState> m_kvAck; // requester -> what its acks carry
+    std::set<std::pair<uint32_t, uint8_t>> m_kvAckPaused; // (RoCE port, VL) paused by RoCE PFC
+    Time m_kvAckActiveHold{MicroSeconds(20)};
+    Time m_kvAckRateWindow{MilliSeconds(1)};
+    uint64_t m_kvAckQueueBytes{256 * 1024};
     bool SendKvAck(const KvAckPending& ack); // false: the UB egress had no room, the ack waits
     std::deque<KvAckPending> m_kvAckPending; // acks whose UB egress had no room, sent by FlushKvAcks
     EventId m_kvAckRetryEvent;

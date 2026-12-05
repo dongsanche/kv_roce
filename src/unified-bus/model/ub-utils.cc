@@ -2413,6 +2413,31 @@ UbUtils::KvTaskRereadNotify(uint32_t nodeId,
 }
 
 void
+UbUtils::KvAckCreditNotify(uint32_t nodeId,
+                           uint32_t requester,
+                           const char* event,
+                           uint32_t senders,
+                           uint32_t alphaInv,
+                           uint64_t inflight,
+                           uint64_t credit)
+{
+    if (trace_path.empty())
+    {
+        return;
+    }
+    const string fileName = trace_path + "runlog/KvAckTrace_node_" + to_string(nodeId) + ".csv";
+    AppendCsvRow(fileName,
+                 "time_ps,event,requester,senders,alpha_inv,inflight,credit",
+                 CsvRow({std::to_string(Simulator::Now().GetPicoSeconds()),
+                         event,
+                         std::to_string(requester),
+                         std::to_string(senders),
+                         std::to_string(alphaInv),
+                         std::to_string(inflight),
+                         std::to_string(credit)}));
+}
+
+void
 UbUtils::ReliableReroutingOccupancyNotify(const UbRecoveryOccupancyEvent& record, bool summary)
 {
     if (trace_path.empty())

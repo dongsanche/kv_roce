@@ -232,6 +232,25 @@ UbDpu::GetTypeId()
                           DataRateValue(DataRate("200Gbps")),
                           MakeDataRateAccessor(&UbDpu::m_kvNpuLineRate),
                           MakeDataRateChecker())
+            .AddAttribute("KvAckActiveHold",
+                          "1825 ack credit (UB_KV_ACK_CREDIT): a 1815e counts among those sending to "
+                          "a requester until this long after its last data frame went to the RoCE side.",
+                          TimeValue(MicroSeconds(100)),
+                          MakeTimeAccessor(&UbDpu::m_kvAckActiveHold),
+                          MakeTimeChecker())
+            .AddAttribute("KvAckQueueBytes",
+                          "1825 ack credit: the queue on the way to a requester, taken as the excess "
+                          "of its frames' forward-to-ack delay over the least one at KvNpuLineRate, "
+                          "from which its acks report congestion.",
+                          UintegerValue(256 * 1024),
+                          MakeUintegerAccessor(&UbDpu::m_kvAckQueueBytes),
+                          MakeUintegerChecker<uint64_t>())
+            .AddAttribute("KvAckRateWindow",
+                          "1825 ack credit: the time over which the bytes forwarded to a requester "
+                          "are compared with KvNpuLineRate.",
+                          TimeValue(MilliSeconds(1)),
+                          MakeTimeAccessor(&UbDpu::m_kvAckRateWindow),
+                          MakeTimeChecker())
             .AddAttribute("KvCnpSignalOnly",
                           "KV push: on a CNP the 1825 only tells the 1815e that the requester's QP "
                           "met congestion; it computes no credit (the 1815e sizes its node credit "
@@ -760,6 +779,10 @@ UbDpu::OnPfcPause(uint32_t portId, uint8_t vl)
     {
         KvFastOnPause(portId, vl);
     }
+    if (KvAckCreditEnabled())
+    {
+        m_kvAckPaused.emplace(portId, vl);
+    }
     if (m_ccRole != CcRole::RP || !m_rpPfcFeedbackEnabled)
     {
         return;
@@ -791,6 +814,7 @@ UbDpu::OnPfcPause(uint32_t portId, uint8_t vl)
 void
 UbDpu::OnPfcResume(uint32_t portId, uint8_t vl)
 {
+    m_kvAckPaused.erase({portId, vl});
     TrySendKv(vl);
     TryKvDoorbell(vl);
     for (auto& entry : m_flowStates)
@@ -1801,14 +1825,111 @@ UbDpu::HandleKvAck(Ptr<Packet> packet, uint32_t outPort)
     {
         KvFastOnAck(requester); // one hardware ack per data frame: the frame's round trip
     }
+    const uint64_t word = KvAckCreditEnabled() ? KvAckWord(requester) : 0;
     m_kvAckPending.push_back(KvAckPending{asu->second.second,
                                           kvHeader.GetVl(),
                                           asu->second.first,
                                           kvHeader.GetTaskId(),
                                           kvHeader.GetOffset(),
-                                          kvHeader.GetLength()});
+                                          kvHeader.GetLength(),
+                                          requester,
+                                          word});
     FlushKvAcks();
     return true;
+}
+
+bool
+UbDpu::KvAckCreditEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_ACK_CREDIT", on) && on.Get();
+    }();
+    return enabled;
+}
+
+uint64_t
+UbDpu::KvAckWord(uint32_t requester)
+{
+    KvAckState& state = m_kvAck[requester];
+    const Time now = Simulator::Now();
+    const int64_t nowNs = now.GetNanoSeconds();
+    // Senders: the 1815es whose last data frame for the requester went out within the hold.
+    uint32_t senders = 0;
+    for (auto asu = state.senders.begin(); asu != state.senders.end();)
+    {
+        if (nowNs - asu->second >= m_kvAckActiveHold.GetNanoSeconds())
+        {
+            asu = state.senders.erase(asu);
+        }
+        else
+        {
+            ++senders;
+            ++asu;
+        }
+    }
+    // The queue on the way to the requester: the excess of this frame's forward-to-ack delay
+    // over the least one seen, as bytes at the NPU's line rate. Frames of one requester leave
+    // over the gateway's ports in order of their send times, as the fast detection assumes.
+    bool congested = false;
+    if (!state.sentAt.empty())
+    {
+        const int64_t delay = nowNs - state.sentAt.front();
+        state.sentAt.pop_front();
+        if (!state.baseKnown || nowNs - state.baseStart > m_kvRttBaseWindow.GetNanoSeconds())
+        {
+            state.prevBaseNs = state.baseNs;
+            state.baseNs = delay;
+            state.baseStart = nowNs;
+            state.baseKnown = true;
+        }
+        else
+        {
+            state.baseNs = std::min(state.baseNs, delay);
+        }
+        const int64_t base =
+            state.prevBaseNs > 0 ? std::min(state.prevBaseNs, state.baseNs) : state.baseNs;
+        state.smoothNs += (static_cast<double>(std::max<int64_t>(0, delay - base)) - state.smoothNs) / 8.0;
+        const double queuedBytes =
+            state.smoothNs * 1e-9 * static_cast<double>(m_kvNpuLineRate.GetBitRate()) / 8.0;
+        congested = queuedBytes > static_cast<double>(m_kvAckQueueBytes);
+    }
+    // ... or frames of the requester held in a lane that RoCE PFC paused.
+    if (!congested)
+    {
+        for (const auto& lane : m_kvAckPaused)
+        {
+            const auto frames = m_kvLanes.find(lane);
+            if (frames == m_kvLanes.end())
+            {
+                continue;
+            }
+            for (const auto& frame : frames->second)
+            {
+                if (frame.kvNpu == requester && frame.kvBytes > 0)
+                {
+                    congested = true;
+                    break;
+                }
+            }
+            if (congested)
+            {
+                break;
+            }
+        }
+    }
+    // How full the requester's port ran: the window's bytes against its line rate, in sixteenths.
+    const uint64_t sent = KvWindowSum(state.window, state.windowStart, m_kvAckRateWindow);
+    uint64_t full = 0;
+    if (!state.windowFrom.IsZero() && now - state.windowFrom >= m_kvAckRateWindow)
+    {
+        const double utilization = static_cast<double>(sent) * 8.0 /
+                                   (m_kvAckRateWindow.GetSeconds() * m_kvNpuLineRate.GetBitRate());
+        full = static_cast<uint64_t>(std::ceil(utilization * 16.0));
+        full = std::min<uint64_t>(full, 16);
+    }
+    return static_cast<uint64_t>(std::min<uint32_t>(senders, 0xFFFFu)) |
+           (congested ? UB_KV_ACK_CONGESTED : 0) | (full << UB_KV_ACK_FULL_SHIFT);
 }
 
 bool
@@ -1827,6 +1948,10 @@ UbDpu::SendKvAck(const KvAckPending& ack)
     kv.SetTaskId(ack.taskId);
     kv.SetOffset(ack.offset);
     kv.SetSeq(ack.offset / 4096);
+    if (KvAckCreditEnabled())
+    {
+        kv.SetKvAddr(ack.word); // the 1825's word rides in the unused address
+    }
     Ptr<Packet> packet = Create<Packet>(0);
     packet->AddHeader(kv);
     UbCna16NetworkHeader cnaHeader;
@@ -2048,6 +2173,17 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
     if (KvFastEnabled() && front.kvBytes > 0)
     {
         KvFastOnSent(front.kvNpu, static_cast<uint32_t>(front.kvBytes), front.kvUbVl);
+    }
+    if (KvAckCreditEnabled() && front.kvBytes > 0)
+    {
+        KvAckState& state = m_kvAck[front.kvNpu];
+        state.senders[front.srcNode] = Simulator::Now().GetNanoSeconds();
+        state.sentAt.push_back(Simulator::Now().GetNanoSeconds());
+        if (state.windowFrom.IsZero())
+        {
+            state.windowFrom = Simulator::Now();
+        }
+        KvWindowAdd(state.window, state.windowStart, front.kvBytes, m_kvAckRateWindow);
     }
     if (KvCcEnabled() && front.kvBytes > 0)
     {

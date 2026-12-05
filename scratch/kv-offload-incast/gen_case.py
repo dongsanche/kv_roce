@@ -182,6 +182,13 @@ global UB_KV_IPQCN "{kv_ipqcn}"
 global UB_KV_NODE_CREDIT "{kv_node_credit}"
 global UB_KV_INFLIGHT_CAP "{kv_inflight_cap}"
 global UB_KV_INFLIGHT_GATE_SSD "{kv_inflight_gate_ssd}"
+global UB_KV_ACK_CREDIT "{kv_ack_credit}"
+default ns3::UbController::KvAckPortBps "{kv_ack_port_bps}"
+default ns3::UbController::KvAckAlphaGrow "{kv_ack_alpha_grow}"
+default ns3::UbController::KvAckAlphaTimer "{kv_ack_alpha_timer}"
+default ns3::UbController::KvAckTimeout "{kv_ack_timeout}"
+default ns3::UbController::KvAckGrowUtilization "{kv_ack_grow_utilization}"
+default ns3::UbDpu::KvAckActiveHold "{kv_ack_active_hold}"
 default ns3::UbController::KvInflightShareBps "{kv_inflight_share}"
 default ns3::UbController::KvInflightMarginBytes "{kv_inflight_margin}"
 default ns3::UbDpu::KvWqeReserveBytes "{kv_wqe_reserve}"
@@ -240,6 +247,15 @@ def parse_bytes(value: str) -> int:
         if value.upper().endswith(suffix):
             return int(float(value[: -len(suffix)]) * mult)
     return int(value)
+
+
+def parse_time(value: str) -> float:
+    """A time such as '73us' or '1ms', in seconds."""
+    value = value.strip().lower()
+    for suffix, mult in (("ms", 1e-3), ("us", 1e-6), ("ns", 1e-9)):
+        if value.endswith(suffix):
+            return float(value[: -len(suffix)]) * mult
+    sys.exit(f"unsupported time {value!r}; use e.g. 5us")
 
 
 def parse_bw_gbps(value: str) -> int:
@@ -620,6 +636,28 @@ def main(argv):
                    help="in-flight cap (turns on --kv-node-credit): the 1815e keeps at most "
                         "share * round trip + margin bytes pushed to a requester NPU and not yet "
                         "acknowledged, every IO per unit; no rate cut on congestion")
+    p.add_argument("--kv-ack-credit", action="store_true",
+                   help="in-flight cap sized by the node credit formula (turns on "
+                        "--kv-inflight-cap): the 1825 sends no signal; each of its acks carries the "
+                        "1815es sending to the NPU, how full the NPU's port ran and whether the way "
+                        "to it is congested. The 1815e keeps 16KB + rate / 8 * NAND cycle * alpha / 2 "
+                        "bytes in flight, rate = NPU port rate / 1815es, alpha halved on congestion "
+                        "and doubled every --kv-ack-alpha-timer without it")
+    p.add_argument("--kv-ack-port-bps", default="200Gbps",
+                   help="ack credit: the NPU port rate the sending 1815es share")
+    p.add_argument("--kv-ack-alpha-grow", type=float, default=2.0,
+                   help="ack credit: alpha is multiplied by this every --kv-ack-alpha-timer "
+                        "without congestion, up to 1 (it starts and bottoms out at 1/256)")
+    p.add_argument("--kv-ack-alpha-timer", default="1ms",
+                   help="ack credit: time between two growths of alpha")
+    p.add_argument("--kv-ack-timeout", default="5us",
+                   help="ack credit: units in flight and no ack for this long counts as congestion")
+    p.add_argument("--kv-ack-active-hold", default="100us",
+                   help="ack credit: a 1815e counts as sending to an NPU until this long after "
+                        "its last data frame left the 1825")
+    p.add_argument("--kv-ack-grow-utilization", type=int, default=15,
+                   help="ack credit: alpha grows only while the NPU port ran below this many "
+                        "sixteenths of its line rate (16 = always)")
     p.add_argument("--kv-inflight-share", default="50Gbps",
                    help="in-flight cap: the part of an NPU's port one 1815e may fill "
                         "(NPU rate / ASUs: 200Gbps / 4)")
@@ -744,6 +782,10 @@ def main(argv):
                         "per token, re-issued once the granted WQE's data fully crosses the "
                         "1825); 1815e-side CBFC credit is unbound (pull tokens bind)")
     args = p.parse_args(argv)
+    if args.kv_ack_credit:
+        args.kv_inflight_cap = True  # the ack credit sizes the in-flight cap; the 1825's per-flow
+        # reservation stays the in-flight cap's (share * 5us + margin): it bounds how many
+        # flows have a WQE at the 1825, not the bytes a flow may have on the way
     if args.kv_inflight_cap:
         args.kv_node_credit = True  # the in-flight cap sizes the node credit
         share_bps = parse_bw_gbps(args.kv_inflight_share) * 1e9
@@ -1028,6 +1070,13 @@ def main(argv):
                                                   kv_node_credit="true" if args.kv_node_credit else "false",
                                                   kv_inflight_cap="true" if args.kv_inflight_cap else "false",
                                                   kv_inflight_gate_ssd="true" if args.kv_inflight_gate_ssd else "false",
+                                                  kv_ack_credit="true" if args.kv_ack_credit else "false",
+                                                  kv_ack_port_bps=args.kv_ack_port_bps,
+                                                  kv_ack_alpha_grow=args.kv_ack_alpha_grow,
+                                                  kv_ack_alpha_timer=args.kv_ack_alpha_timer,
+                                                  kv_ack_timeout=args.kv_ack_timeout,
+                                                  kv_ack_grow_utilization=args.kv_ack_grow_utilization,
+                                                  kv_ack_active_hold=args.kv_ack_active_hold,
                                                   kv_flow_cycle=args.kv_flow_cycle,
                                                   kv_ssd_flow_cycle=args.kv_ssd_flow_cycle,
                                                   kv_io_slot_gap=args.kv_io_slot_gap,

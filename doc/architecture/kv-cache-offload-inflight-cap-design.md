@@ -336,6 +336,20 @@ SSD 模型本身没有改。
 | `KvSsdFlowCycle` | 1815e | 0（关闭） | 0 | `--kv-ssd-flow-cycle` | 读 SSD 按时间分：一圈的长度，一圈里每条流最多向 SSD 提交份额 × 一圈时间（按整个 4KB 单元计，至少 1 个），各 QP 轮流；这个模式下推送时不检查在飞上限。打开后与当前方案打平（第 10 节） |
 | `KvIoSlotGap` | 1815e | 0（关闭） | 0 | `--kv-io-slot-gap` | 大 IO 整个读、按时间片错开：128KB 及以上的 IO 一次全部交给 SSD，每条流每个时间片最多开始读一个；参数是发往同一个 NPU 的各条流的时间片间隔。打开后吞吐与当前方案打平，但 1MB IO 阶段有 PFC 暂停（第 10 节） |
 
+按公式算在飞上限的可选参数（打开 `--kv-ack-credit` 时才写入）：
+
+| 参数 | 位置 | 代码默认 | 生成器参数 | 含义 |
+|---|---|---|---|---|
+| `UB_KV_ACK_CREDIT` | 全局 | false | `--kv-ack-credit` | 1825 只在确认里带信息，1815e 按公式算在飞上限；打开时同时打开在飞上限 |
+| `KvAckPortBps` | 1815e | 200Gbps | `--kv-ack-port-bps` | NPU 端口带宽，速率 = 它 ÷ 正在发送的 1815e 数量 |
+| `KvAckAlphaInit` | 1815e | 1/256 | — | alpha 的起点和最小值 |
+| `KvAckAlphaGrow` / `KvAckAlphaTimer` | 1815e | 2.0 / 1ms | `--kv-ack-alpha-grow`、`--kv-ack-alpha-timer` | 没有拥塞且端口未满时，alpha 每隔多久乘以几 |
+| `KvAckGrowUtilization` | 1815e | 15 | `--kv-ack-grow-utilization` | 端口利用率低于十六分之几时 alpha 才增长 |
+| `KvAckTimeout` | 1815e | 5µs | `--kv-ack-timeout` | 有单元在飞而多久没有确认算拥塞 |
+| `KvAckActiveHold` | 1825 | 100µs | `--kv-ack-active-hold` | 一个 1815e 多久没有数据经过就算不在发送 |
+| `KvAckQueueBytes` | 1825 | 256KB | — | 到 NPU 的排队估计超过多少，确认里带拥塞 |
+| `KvAckRateWindow` | 1825 | 1ms | — | 端口利用率的统计时间 |
+
 和当前方案一起固定使用、没有改动的设置：
 
 | 参数 | 取值 | 含义 |
@@ -350,7 +364,8 @@ SSD 模型本身没有改。
 `UB_KV_FAST_DETECT`（1825 快速检测）、`UB_KV_INFLIGHT_GATE_SSD`（在提交 SSD 之前检查在飞量，
 生成器参数 `--kv-inflight-gate-ssd`）、`KvFlowCycle`（1815e 出口按时间分，生成器参数 `--kv-flow-cycle`）、`KvSsdFlowCycle`（读 SSD 按时间分，
 生成器参数 `--kv-ssd-flow-cycle`）、`KvIoSlotGap`（大 IO 整个读、按时间片错开，生成器参数
-`--kv-io-slot-gap`）。当前方案的结果都是在这些开关关闭下得到的。
+`--kv-io-slot-gap`）、`UB_KV_ACK_CREDIT`（在飞上限按节点信用公式算、信息来自确认，生成器参数
+`--kv-ack-credit`）。当前方案的结果都是在这些开关关闭下得到的。
 
 ## 6. 运行方法
 
@@ -469,6 +484,7 @@ python3.12 scratch/kv-offload-incast/run_ack_sweep.py --asu-count 8 --npu-count 
 | 1825 快速检测（`UB_KV_FAST_DETECT`） | 多数组吞吐下降 13%–72% | 通知越密降速越狠，在飞数据却没有变小 |
 | 在提交 SSD 之前检查在飞量（`UB_KV_INFLIGHT_GATE_SSD`） | 8 个 ASU 打 4 个 NPU：余量 24KB 时 60G（7%），余量 232KB 时 153G（19%）；当前方案 734G | 在飞量要覆盖 SSD 的访问时间和排队时间，每条流能同时读的单元太少 |
 | 读 SSD 按时间分、各 QP 轮流读，一圈 8µs（`KvSsdFlowCycle`） | 8 个 ASU 打 4 个 NPU：737G（92%），PFC 暂停 0 次，推送时不检查在飞上限；当前方案 734G。72KB 和 8KB 混合：748G（94%），暂停 0 次；当前方案 756G | 和当前方案打平；一条流最多只用自己的一份，空闲带宽用不上。保留为默认关闭的参数 |
+| 在飞上限按节点信用公式算，1825 只在确认里带信息（`UB_KV_ACK_CREDIT`） | 8、16、24 个 ASU 打 4 个 NPU：745、732、723 Gbps，PFC 暂停 0 次；当前方案 748、772、751 | 吞吐没有提高；alpha 几乎一直停在最小值。好处是份额自动算，不用手工指定（试验记录 9.17） |
 | 大 IO 整个读、按时间片错开（`KvIoSlotGap`，间隔 42µs） | 8 个 ASU 打 4 个 NPU：727G（91%），PFC 暂停 15165 次（占端口时间 9%），全部在 1MB IO 阶段；当前方案 734G、0 次 | 大 IO 整个读回时是约 93Gbps 的突发，几条流的读回重叠就超过暂停阈值 |
 | 1815e 出口按时间分（`KvFlowCycle`） | 8 个 ASU 打 4 个 NPU：一圈 8µs 时 737G，一圈 1µs 时 715G，暂停都是 0 次；当前方案 734G | 和当前方案打平（差别在波动范围内）；保留为默认关闭的参数 |
 | 只调大交换机的暂停阈值 | 453 → 505G（57% → 63%），暂停仍占 30% | 发送端没有被限制，队列涨到阈值为止 |

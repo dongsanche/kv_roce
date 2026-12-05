@@ -667,6 +667,20 @@ private:
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
 
+    ns3::GlobalValue g_kv_ack_credit =
+        ns3::GlobalValue("UB_KV_ACK_CREDIT",
+                         "KV-push in-flight cap sized by the node credit formula (with "
+                         "UB_KV_INFLIGHT_CAP): the 1825 sends no signal of its own; every ack it "
+                         "returns to a 1815e carries the number of 1815es that are sending to the "
+                         "requester and whether the way to the requester is congested. The 1815e "
+                         "takes rate = KvAckPortBps / that number, cuts alpha on a congested ack or "
+                         "when an acknowledged unit is late (KvAckTimeout), doubles it after "
+                         "KvAckAlphaTimer without congestion while the requester's port is not "
+                         "full, and keeps at most "
+                         "KvCcCreditBaseBytes + rate / 8 * KvNandCycle * alpha / 2 bytes in flight.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
     ns3::GlobalValue g_kv_fast_detect =
         ns3::GlobalValue("UB_KV_FAST_DETECT",
                          "KV-push fast congestion detection on the 1825: per destination NPU the 1825 "
@@ -1009,6 +1023,18 @@ private:
                                    uint32_t qpn,
                                    uint32_t fromSeq,
                                    uint32_t endSeq);
+    // Ack credit (UB_KV_ACK_CREDIT): the in-flight cap of a requester changed, or the 1825
+    // reported congestion for it. alpha is logged as its inverse (256 = 1/256).
+  public:
+    static void KvAckCreditNotify(uint32_t nodeId,
+                                  uint32_t requester,
+                                  const char* event,
+                                  uint32_t senders,
+                                  uint32_t alphaInv,
+                                  uint64_t inflight,
+                                  uint64_t credit);
+
+  private:
 
     static void PortTxNotify(uint32_t nodeId, uint32_t portId, uint32_t size);
 

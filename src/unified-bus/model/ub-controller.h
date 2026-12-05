@@ -145,6 +145,15 @@ public:
         Time rttPrevWinMin{0};
         Time lastCut{0};               // time of the last rate cut
         EventId increaseEvent;
+        // Ack credit (UB_KV_ACK_CREDIT): rate = KvAckPortBps / senders, alpha and the late-ack
+        // check of the requester.
+        double ackAlpha{1.0 / 256.0};
+        uint32_t ackSenders{0};        // 1815es sending to the requester, 0 = none reported yet
+        uint64_t ackInflight{0};       // bytes pushed to the requester and not acknowledged
+        Time ackLastAck{0};            // time of the last ack of the requester
+        Time ackLastCut{0};
+        EventId ackCheckEvent;         // late-ack check, runs while units are in flight
+        EventId ackGrowEvent;          // alpha grows while no congestion is reported
     };
     static bool KvCcEnabled();
     static bool KvAsuQueueEnabled();
@@ -158,6 +167,15 @@ public:
     // the in-flight cap KvInflightShareBps * unloaded round trip + KvInflightMarginBytes.
     uint64_t KvNodeCreditTotal(uint32_t requester) const;
     static bool KvInflightCapEnabled();
+    // UB_KV_ACK_CREDIT with the in-flight cap: the cap is sized by the node credit formula.
+    static bool KvAckCreditEnabled();
+    // An ack of the requester carried the 1825's word: senders and congestion.
+    void KvAckInfo(uint32_t requester, uint64_t word);
+    // Congestion reported for the requester: alpha is halved at most once per KvNodeCnpPeriod.
+    void KvAckCongestion(uint32_t requester);
+    void KvAckCheck(uint32_t requester);
+    void KvAckGrow(uint32_t requester);
+    void KvAckCreditLog(uint32_t requester, const char* event); // KvAckTrace
     static bool KvInflightGateSsd();
     void KvRttSample(uint32_t requester, Time rtt);
     Time KvBaseRtt(const KvNodeCc& state) const;
@@ -218,7 +236,7 @@ public:
     bool KvSsdPaced() const;
     void KvSsdPump();
     void OnKvReadUnit(uint64_t taskKey, uint32_t unitIndex);
-    void OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes);
+    void OnKvAck(uint32_t taskId, uint32_t offset, uint32_t bytes, uint64_t word = 0);
     void KvIoDone(uint64_t taskKey);
     void ApplyEgressIoBurst();
     void PumpKvPush(uint64_t taskKey);
@@ -280,6 +298,13 @@ public:
     double m_kvNodeAlphaGain{1.0 / 256.0};
     Time m_kvNodeRateTimer{MicroSeconds(55)};
     Time m_kvNodeCnpPeriod{MicroSeconds(50)}; // least time between two cuts of one node's rate
+    // Ack credit (UB_KV_ACK_CREDIT).
+    DataRate m_kvAckPortBps{"200Gbps"};
+    double m_kvAckAlphaInit{1.0 / 256.0};
+    double m_kvAckAlphaGrow{2.0};
+    Time m_kvAckAlphaTimer{MilliSeconds(1)};
+    Time m_kvAckTimeout{MicroSeconds(5)};
+    uint64_t m_kvAckGrowUtilization{15}; // sixteenths of the requester's line rate
 
     static TypeId GetTypeId();
 
