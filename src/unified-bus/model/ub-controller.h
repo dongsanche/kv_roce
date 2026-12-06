@@ -75,6 +75,7 @@ public:
         std::map<uint32_t, Time> unitTimes; // KvNodeCredit: unit start -> when its credit was taken
         uint32_t unitsTotal{0};  // SSD units of the current read of this IO
         uint32_t unitsPushed{0}; // units pushed to the fabric
+        uint64_t seq{0};         // UB_KV_IO_FIFO: the IO's arrival order on this 1815e
     };
     // Credit an IO holds after it was read: it is given back unit by unit as the 1825
     // acknowledges the IO's data (the requester's NIC took it). A re-read of a task is charged
@@ -177,6 +178,8 @@ public:
     void KvAckGrow(uint32_t requester);
     void KvAckCreditLog(uint32_t requester, const char* event); // KvAckTrace
     static bool KvInflightGateSsd();
+    // UB_KV_IO_FIFO with the in-flight cap: a requester's IOs are read and pushed in arrival order.
+    static bool KvIoFifo();
     void KvRttSample(uint32_t requester, Time rtt);
     Time KvBaseRtt(const KvNodeCc& state) const;
     DataRate m_kvInflightShareBps;      // in-flight cap: this 1815e's part of the NPU's port
@@ -257,10 +260,17 @@ public:
     // cap is on: then a push that has pushed a unit goes to the back, so the credit that comes
     // back goes to the next IO in line (the QPs take turns) instead of to the same IO.
     std::deque<uint64_t> m_kvStarved;
-    std::set<uint64_t> m_kvStarvedIn;         // the keys in m_kvStarved, each once
+    std::map<uint64_t, uint32_t> m_kvStarvedIn; // the keys in m_kvStarved, each once -> their requester
+    std::map<uint32_t, uint32_t> m_kvStarvedPerNode; // UB_KV_IO_FIFO: waiting IOs of each requester
     bool m_kvUnitCharged{false};              // PumpKvPush: whether its last call took a unit's credit
     bool m_kvPumpFront{false};                // PumpKvPush: called for the front of m_kvStarved
+    uint64_t m_kvIoSeq{0};                    // UB_KV_IO_FIFO: arrival counter of the push tasks
     void KvStarve(uint64_t taskKey);
+    // UB_KV_IO_FIFO: the IO's arrival order (0 once it is gone, so it sorts first and is dropped).
+    uint64_t KvIoSeq(uint64_t taskKey) const;
+    // The IO leaves the starved line wherever it sits (the in-flight cap's rotation only ever
+    // leaves it at the front).
+    void KvStarvedRemove(uint64_t taskKey);
     std::deque<KvReq> m_kvBigQ;           // big IOs holding their node credit, waiting for the global credit
     int64_t m_kvBigTotal{-1};             // global big-IO credit size; -1 = the configured default is not applied yet
     int64_t m_kvBigFree{0};               // part of it no running big IO holds

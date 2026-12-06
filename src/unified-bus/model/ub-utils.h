@@ -667,6 +667,17 @@ private:
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
 
+    ns3::GlobalValue g_kv_ssd_fifo =
+        ns3::GlobalValue("UB_KV_IO_FIFO",
+                         "KV-push IOs of a requester in arrival order (with UB_KV_INFLIGHT_CAP): "
+                         "the 1815e reads a requester's IOs from the SSD in the order they arrived "
+                         "and gives the requester's in-flight credit to its oldest waiting IO "
+                         "first; an IO behind the oldest one only reads ahead "
+                         "(KvSsdReadAheadUnits units). Off: every IO of the requester takes one "
+                         "unit per round, so queued IOs all finish together.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
     ns3::GlobalValue g_kv_ack_credit =
         ns3::GlobalValue("UB_KV_ACK_CREDIT",
                          "KV-push in-flight cap sized by the node credit formula (with "

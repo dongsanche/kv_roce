@@ -1146,6 +1146,7 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
         push.ubPort = inPort;
         push.qpn = kv.GetQpn();
         push.wqeLength = kv.GetLength();
+        push.seq = ++m_kvIoSeq;
         m_kvPushTasks[KvTaskKey(taskId, 0)] = push;
         SubmitKvRead(KvTaskKey(taskId, 0));
         break;
@@ -1317,6 +1318,7 @@ UbController::KvStartRead(const KvReq& req)
     push.wqeLength = req.length;
     push.ioIndex = req.ioIndex;
     push.ioCount = req.ioCount;
+    push.seq = ++m_kvIoSeq;
     m_kvPushTasks[KvTaskKey(req.taskId, req.ioIndex)] = push;
     // The IO holds its credit until the 1825 acknowledges its data frame by frame.
     KvAckRecord record;
@@ -1510,6 +1512,57 @@ UbController::KvPumpStarved()
         }
         return;
     }
+    if (KvIoFifo())
+    {
+        // Arrival order: the line is in arrival order, so its front is the oldest waiting IO. It is
+        // tried; when it takes a unit it goes back to its arrival place and the new front is
+        // tried, until every requester with waiting IOs has refused credit since the last unit
+        // left. The IOs of a requester that refused are held out of the line until this pass
+        // ends (the pass would otherwise walk through all of them) and go back to the front.
+        std::vector<std::pair<uint64_t, uint32_t>> held;
+        size_t present = m_kvStarvedPerNode.size();
+        std::set<uint32_t> failed;
+        while (!m_kvStarved.empty() && failed.size() < present)
+        {
+            const uint64_t taskKey = m_kvStarved.front();
+            m_kvStarved.pop_front();
+            const auto in = m_kvStarvedIn.find(taskKey);
+            const uint32_t requester = in != m_kvStarvedIn.end() ? in->second : 0;
+            m_kvStarvedIn.erase(in);
+            if (--m_kvStarvedPerNode[requester] == 0)
+            {
+                m_kvStarvedPerNode.erase(requester);
+            }
+            const auto it = m_kvPushTasks.find(taskKey);
+            if (it != m_kvPushTasks.end())
+            {
+                if (failed.count(requester) != 0)
+                {
+                    held.emplace_back(taskKey, requester);
+                    continue;
+                }
+                m_kvUnitCharged = false;
+                m_kvPumpFront = true;
+                PumpKvPush(taskKey); // back into the line at its arrival place while it still waits
+                m_kvPumpFront = false;
+                if (m_kvUnitCharged)
+                {
+                    failed.clear();
+                }
+                else
+                {
+                    failed.insert(requester);
+                }
+            }
+        }
+        for (auto it = held.rbegin(); it != held.rend(); ++it)
+        {
+            m_kvStarved.push_front(it->first);
+            m_kvStarvedIn.emplace(it->first, it->second);
+            ++m_kvStarvedPerNode[it->second];
+        }
+        return;
+    }
     // Rotation, one round over the line, oldest first; it ends when a whole round took no credit.
     for (size_t waiting = m_kvStarved.size(), failed = 0; !m_kvStarved.empty() && failed < waiting;)
     {
@@ -1528,10 +1581,55 @@ UbController::KvPumpStarved()
 void
 UbController::KvStarve(uint64_t taskKey)
 {
-    if (m_kvStarvedIn.insert(taskKey).second)
+    const auto me = m_kvPushTasks.find(taskKey);
+    const uint32_t requester = me != m_kvPushTasks.end() ? me->second.dstNode : 0;
+    if (!m_kvStarvedIn.emplace(taskKey, requester).second)
     {
-        m_kvStarved.push_back(taskKey);
+        return;
     }
+    if (KvIoFifo())
+    {
+        // Arrival order: the line stays sorted by the IOs' arrival wherever an IO starves.
+        ++m_kvStarvedPerNode[requester];
+        const uint64_t seq = KvIoSeq(taskKey);
+        const auto pos = std::upper_bound(
+            m_kvStarved.begin(), m_kvStarved.end(), seq,
+            [&](const uint64_t arrival, const uint64_t key) { return arrival < KvIoSeq(key); });
+        m_kvStarved.insert(pos, taskKey);
+        return;
+    }
+    m_kvStarved.push_back(taskKey);
+}
+
+uint64_t
+UbController::KvIoSeq(uint64_t taskKey) const
+{
+    const auto it = m_kvPushTasks.find(taskKey);
+    return it != m_kvPushTasks.end() ? it->second.seq : 0;
+}
+
+void
+UbController::KvStarvedRemove(uint64_t taskKey)
+{
+    const auto in = m_kvStarvedIn.find(taskKey);
+    if (in == m_kvStarvedIn.end())
+    {
+        return;
+    }
+    if (KvIoFifo())
+    {
+        const auto pos = std::find(m_kvStarved.begin(), m_kvStarved.end(), taskKey);
+        if (pos != m_kvStarved.end())
+        {
+            m_kvStarved.erase(pos);
+        }
+        const auto count = m_kvStarvedPerNode.find(in->second);
+        if (count != m_kvStarvedPerNode.end() && --count->second == 0)
+        {
+            m_kvStarvedPerNode.erase(count);
+        }
+    }
+    m_kvStarvedIn.erase(in);
 }
 
 bool
@@ -1556,6 +1654,17 @@ UbController::KvAckCreditEnabled()
     static const bool enabled = []() {
         BooleanValue on;
         return KvInflightCapEnabled() && GlobalValue::GetValueByNameFailSafe("UB_KV_ACK_CREDIT", on) &&
+               on.Get();
+    }();
+    return enabled;
+}
+
+bool
+UbController::KvIoFifo()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return KvInflightCapEnabled() && GlobalValue::GetValueByNameFailSafe("UB_KV_IO_FIFO", on) &&
                on.Get();
     }();
     return enabled;
@@ -2463,7 +2572,30 @@ UbController::KvSsdPump()
                 continue;
             }
             uint64_t taskKey = line.front();
-            if (KvSsdCycled())
+            if (KvIoFifo())
+            {
+                // Arrival order: the first IO of the line that can still take a unit gets it and
+                // keeps its place. The IOs behind it only read ahead (at most `ahead` units each)
+                // while it has no room, so a queued request never slows the one before it.
+                bool found = false;
+                for (const uint64_t candidate : line)
+                {
+                    const auto cand = m_kvPushTasks.find(candidate);
+                    if (cand != m_kvPushTasks.end() && cand->second.nextRead < cand->second.unitsTotal &&
+                        cand->second.readsLeft + cand->second.ready.size() < ahead)
+                    {
+                        taskKey = candidate;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    ++it;
+                    continue;
+                }
+            }
+            if (!KvIoFifo() && KvSsdCycled())
             {
                 // The requester's QPs take turns: the first IO of a QP other than the one served
                 // last comes to the head of the line.
@@ -2518,8 +2650,11 @@ UbController::KvSsdPump()
                 }
             }
             // Its read-ahead is out: behind the requester's other IOs.
-            line.push_back(taskKey);
-            line.pop_front();
+            if (!KvIoFifo())
+            {
+                line.push_back(taskKey);
+                line.pop_front();
+            }
             if (m_kvSsdInflight + unit > m_kvSsdQueueBytes)
             {
                 break;
@@ -2564,6 +2699,12 @@ UbController::KvIoDone(uint64_t taskKey)
         return;
     }
     KvPushTask& push = it->second;
+    // The IO is over: it leaves the starved line, so a pump pass that runs while it completes
+    // (KvDequeue below) does not try it a second time.
+    if (KvIoFifo())
+    {
+        KvStarvedRemove(taskKey);
+    }
     if (push.ioCount > 1 && --m_kvBatchLeft[push.taskId] > 0)
     {
         m_kvPushTasks.erase(it);
@@ -2621,6 +2762,10 @@ UbController::KvIoDone(uint64_t taskKey)
         SubmitKvRead(taskKey);
         return;
     }
+    if (KvIoFifo())
+    {
+        KvStarvedRemove(taskKey);
+    }
     m_kvPushTasks.erase(it);
 }
 
@@ -2669,9 +2814,15 @@ UbController::PumpKvPush(uint64_t taskKey)
             else
             {
                 // In-flight cap: a unit that comes back from the SSD while other IOs wait for the
-                // cap goes behind them instead of taking the credit they wait for.
-                if (KvInflightCapEnabled() && !m_kvPumpFront && !m_kvStarved.empty() &&
-                    m_kvStarved.front() != taskKey)
+                // cap goes behind them instead of taking the credit they wait for. In arrival
+                // order (UB_KV_IO_FIFO) only an older IO makes it wait.
+                bool olderWaiting = !m_kvStarved.empty() && m_kvStarved.front() != taskKey;
+                if (olderWaiting && KvIoFifo())
+                {
+                    const auto front = m_kvPushTasks.find(m_kvStarved.front());
+                    olderWaiting = front != m_kvPushTasks.end() && front->second.seq < push.seq;
+                }
+                if (KvInflightCapEnabled() && !m_kvPumpFront && olderWaiting)
                 {
                     KvStarve(taskKey);
                     return;

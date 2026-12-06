@@ -182,6 +182,7 @@ global UB_KV_IPQCN "{kv_ipqcn}"
 global UB_KV_NODE_CREDIT "{kv_node_credit}"
 global UB_KV_INFLIGHT_CAP "{kv_inflight_cap}"
 global UB_KV_INFLIGHT_GATE_SSD "{kv_inflight_gate_ssd}"
+global UB_KV_IO_FIFO "{kv_io_fifo}"
 global UB_KV_ACK_CREDIT "{kv_ack_credit}"
 default ns3::UbController::KvAckPortBps "{kv_ack_port_bps}"
 default ns3::UbController::KvAckAlphaGrow "{kv_ack_alpha_grow}"
@@ -682,6 +683,11 @@ def main(argv):
                    help="take the in-flight credit when a unit is handed to the SSD, so the SSD "
                         "reads a unit only when its flow has room (with --kv-inflight-cap); the "
                         "credit then covers the SSD access time, raise --kv-inflight-margin")
+    p.add_argument("--kv-io-fifo", action="store_true",
+                   help="in-flight cap: a 1815e reads and pushes a requester's IOs from the SSD in arrival "
+                        "order, the requester's in-flight credit going to its oldest waiting IO; the IOs behind the first one only read ahead while it is full. "
+                        "Off: every IO of the requester takes one unit per round (with "
+                        "--kv-inflight-cap and --kv-ssd-queue)")
     p.add_argument("--kv-io-slot-gap", default="0",
                    help="large IOs by slot (with --kv-inflight-cap and --kv-ssd-flow-cycle): an IO of at "
                         "least 128KB is handed to the SSD whole, at most one per slot of its flow; the "
@@ -773,6 +779,12 @@ def main(argv):
                         "replaces --kv-bytes/--reads-per-asu")
     p.add_argument("--incast-count", type=int, default=1,
                    help="incast: number of such incasts each NPU runs concurrently")
+    p.add_argument("--incast-waves", type=int, default=1,
+                   help="incast with --incast-phases: number of times each incast of "
+                        "--incast-count repeats its phases; wave w starts at w x "
+                        "--incast-wave-gap whatever the earlier waves are doing")
+    p.add_argument("--incast-wave-gap", default="",
+                   help="incast: start interval between the --incast-waves waves, e.g. '200us'")
     p.add_argument("--shuffle-seed", type=int, default=None,
                    help="incast: shuffle each NPU's read order with this seed instead of "
                         "listing them grouped by ASU (KV blocks are hash-spread over the "
@@ -967,6 +979,11 @@ def main(argv):
             for spec in args.incast_phases.split(","):
                 size, count = spec.lower().split("x")
                 phases.append((parse_bytes(size), int(count)))
+        wave_gap_ns = parse_time(args.incast_wave_gap) * 1e9 if args.incast_wave_gap else 0.0
+        if args.incast_waves < 1:
+            sys.exit("--incast-waves must be at least 1")
+        if args.incast_waves > 1 and not wave_gap_ns:
+            sys.exit("--incast-waves > 1 needs --incast-wave-gap")
         for npu_idx, npu_id in enumerate(npu_ids):
             for asu_idx, asu_id in enumerate(asu_ids):
                 pri = priority_for_asu(asu_idx)
@@ -978,13 +995,18 @@ def main(argv):
                             task_id += 1
                         continue
                     for k in range(args.incast_count):
-                        for i, (size, count) in enumerate(phases):
-                            phase_id = 1 + (npu_idx * args.incast_count + k) * len(phases) + i
-                            dep = "" if i == 0 else str(phase_id - 1)
-                            for _ in range(count):
-                                tf_rows.append([task_id, npu_id, asu_id, size, "URMA_READ", pri,
-                                                "10ns", phase_id, dep, 0, port])
-                                task_id += 1
+                     for w in range(args.incast_waves):
+                      for i, (size, count) in enumerate(phases):
+                        # One wave = the phases once; a wave's first phase has no dependency
+                        # and starts at w x gap, the later ones follow the previous phase.
+                        phase_id = 1 + ((npu_idx * args.incast_count + k) * args.incast_waves
+                                        + w) * len(phases) + i
+                        dep = "" if i == 0 else str(phase_id - 1)
+                        delay = "10ns" if w == 0 else f"{int(w * wave_gap_ns) + 10}ns"
+                        for _ in range(count):
+                            tf_rows.append([task_id, npu_id, asu_id, size, "URMA_READ", pri,
+                                            delay, phase_id, dep, 0, port])
+                            task_id += 1
 
     if args.shuffle_seed is not None and args.workload == "incast":
         # Grouped by ASU, the first reads of every NPU all target ASU 0: a bounded per-VL
@@ -1070,6 +1092,7 @@ def main(argv):
                                                   kv_node_credit="true" if args.kv_node_credit else "false",
                                                   kv_inflight_cap="true" if args.kv_inflight_cap else "false",
                                                   kv_inflight_gate_ssd="true" if args.kv_inflight_gate_ssd else "false",
+                                                  kv_io_fifo="true" if args.kv_io_fifo else "false",
                                                   kv_ack_credit="true" if args.kv_ack_credit else "false",
                                                   kv_ack_port_bps=args.kv_ack_port_bps,
                                                   kv_ack_alpha_grow=args.kv_ack_alpha_grow,
