@@ -7,7 +7,8 @@
 >
 > **本文是当前方案的完整描述**：机制、参数、运行方法、结果、代价和没有解决的问题。每一处改动
 > 当初为什么这样改、依据哪些测量，放在附录 A。按时间顺序的实验记录见
-> `kv-cache-offload-inflight-cap-trials.md`；从 ECN 标记到 PFC 暂停的时间分析见
+> `kv-cache-offload-inflight-cap-trials.md`；各个场景的吞吐、延迟和 PFC 暂停汇总在
+> `kv-cache-offload-performance-summary.md`；从 ECN 标记到 PFC 暂停的时间分析见
 > `kv-cache-offload-ecn-pfc-reaction-analysis.md`；整体架构见 `kv-cache-offload-ub-roce.md`。
 >
 > 文中吞吐单位 Gbps，延迟单位 µs（标明 ms 的除外）。"利用率"是窗口吞吐占 NPU 端口总带宽的比例。
