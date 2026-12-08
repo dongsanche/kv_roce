@@ -373,3 +373,16 @@ python3.12 scratch/kv-offload-incast/run_ack_sweep.py --asu-count 8 --npu-count 
 # 1825 按 QP 算速度：加 --kv-qp-dcqcn
 # 有预读的旧版本：加 --no-kv-inflight-gate-ssd
 ```
+
+## 13. 2026 年 12 月更新：三种流控方案在不同规模和到达间隔下的对比
+
+五种设置（不控制在飞量、默认方案、第 1、2、3 组）在 8、16、24 个 ASU 打 4 个和 1 个 NPU，以及 8 个
+ASU 打 4 个 NPU、20 波、间隔 1ms、200µs、50µs 下的吞吐、暂停和延迟，见方案文档
+（`kv-cache-offload-cc-schemes.md`）第 8.10 节。种子 1，每个数一次运行。
+
+- 打 4 个 NPU、8 和 16 个 ASU，以及持续到达时：默认方案最高，暂停 0 次（持续到达时 52–137 次）。
+- 24 个 ASU 打 4 个 NPU：默认方案 502Gbps，不控制在飞量 534Gbps，默认方案不再更高；和份额取
+  200Gbps ÷ ASU 数有关（份额 25Gbps 时 740Gbps，暂停 26843 次）。
+- 打 1 个 NPU：默认方案 182–188Gbps，不控制在飞量 196–197Gbps。
+- 单种子下一次运行的相差在 15% 以内时，按"没有变化"读。
+
