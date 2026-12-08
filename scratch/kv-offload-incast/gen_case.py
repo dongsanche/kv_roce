@@ -138,8 +138,9 @@ default ns3::UbHostDcqcn::RateAi "40Mbps"
 default ns3::UbHostDcqcn::HyperAiRate "100Mbps"
 default ns3::UbHostDcqcn::FastRecoveryLimit "5"
 default ns3::UbHostDcqcn::AlphaGain "0.00390625"
-default ns3::UbSwitchDcqcn::KminBytes "5120"
-default ns3::UbSwitchDcqcn::KmaxBytes "204800"
+# The RoCE switch's marking thresholds: the union switches take UB_UNION_DCQCN_* below instead.
+default ns3::UbSwitchDcqcn::KminBytes "{roce_kmin}"
+default ns3::UbSwitchDcqcn::KmaxBytes "{roce_kmax}"
 default ns3::UbSwitchDcqcn::Pmax "0.01"
 
 # UB transport: RTP (default) or CTP (compact, coarse per-dest-Entity/VL CNP rate control)
@@ -676,9 +677,14 @@ def main(argv):
                    help="scheme 3: DPU acts as a per-side CC terminus; when the union marks FECN on "
                         "ASU->NPU data from its local backlog, the DPU sends a local cut-CNP back to "
                         "the source ASU (per-hop local CC). Use with --dpu-role transparent.")
+    p.add_argument("--roce-kmin", default="5120",
+                   help="RoCE switch DCQCN Kmin in bytes (the PFC switch; default 5120)")
+    p.add_argument("--roce-kmax", default="204800",
+                   help="RoCE switch DCQCN Kmax in bytes, where the marking probability is Pmax "
+                        "(default 204800)")
     p.add_argument("--union-kmin", default="5120",
-                   help="union-only DCQCN Kmin in bytes (CBFC bus switches only; RoCE switches keep "
-                        "the 5120 default). Lower to sensitize union per-NL FECN marking.")
+                   help="union-only DCQCN Kmin in bytes (CBFC bus switches only; the RoCE switch "
+                        "takes --roce-kmin). Lower to sensitize union per-NL FECN marking.")
     p.add_argument("--union-per-vl-mark", action="store_true",
                    help="the union marks a frame by its own VL's backlog only (default: the NL "
                         "of two VLs shares one marking decision, so a lightly loaded VL is "
@@ -1381,6 +1387,8 @@ def main(argv):
                                                    pfc_alpha_shift=args.pfc_alpha_shift,
                                                    headroom_bytes=(parse_bytes(args.headroom_bytes) if args.headroom_bytes
                                                                    else args.npu_count * 1048576),
+                                                  roce_kmin=args.roce_kmin,
+                                                  roce_kmax=args.roce_kmax,
                                                   union_kmin=args.union_kmin,
                                                   union_kmax=args.union_kmax,
                                                   union_per_vl_mark="true" if args.union_per_vl_mark else "false",

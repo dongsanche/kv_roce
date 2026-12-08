@@ -4429,15 +4429,21 @@ UbUtils::CreateNode(const std::vector<UbStructuredNodeConfig>& nodes,
             cc->SetAttributeFailSafe("VlPerNl", UintegerValue(2));
             // Union-only DCQCN thresholds (UB_UNION_DCQCN_*): lets experiments sensitize union
             // ECN marking without touching the RoCE switches' ns3::UbSwitchDcqcn defaults.
-            UintegerValue unionKmin;
-            UintegerValue unionKmax;
-            DoubleValue unionPmax;
-            ns3::GlobalValue::GetValueByNameFailSafe("UB_UNION_DCQCN_KMIN_BYTES", unionKmin);
-            ns3::GlobalValue::GetValueByNameFailSafe("UB_UNION_DCQCN_KMAX_BYTES", unionKmax);
-            ns3::GlobalValue::GetValueByNameFailSafe("UB_UNION_DCQCN_PMAX", unionPmax);
-            cc->SetAttributeFailSafe("KminBytes", unionKmin);
-            cc->SetAttributeFailSafe("KmaxBytes", unionKmax);
-            cc->SetAttributeFailSafe("Pmax", unionPmax);
+            // The RoCE switch is a SWITCH node too (flow control PFC*): it keeps the
+            // ns3::UbSwitchDcqcn defaults, these globals are the union's alone.
+            const bool roceSwitch = nodeConfig.flowControl.rfind("PFC", 0) == 0;
+            if (!roceSwitch)
+            {
+                UintegerValue unionKmin;
+                UintegerValue unionKmax;
+                DoubleValue unionPmax;
+                ns3::GlobalValue::GetValueByNameFailSafe("UB_UNION_DCQCN_KMIN_BYTES", unionKmin);
+                ns3::GlobalValue::GetValueByNameFailSafe("UB_UNION_DCQCN_KMAX_BYTES", unionKmax);
+                ns3::GlobalValue::GetValueByNameFailSafe("UB_UNION_DCQCN_PMAX", unionPmax);
+                cc->SetAttributeFailSafe("KminBytes", unionKmin);
+                cc->SetAttributeFailSafe("KmaxBytes", unionKmax);
+                cc->SetAttributeFailSafe("Pmax", unionPmax);
+            }
             BooleanValue unionPerVlMark;
             if (GlobalValue::GetValueByNameFailSafe("UB_UNION_DCQCN_PER_VL_MARK", unionPerVlMark))
             {
