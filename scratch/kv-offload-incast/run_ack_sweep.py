@@ -115,6 +115,8 @@ def main(argv):
     p.add_argument("--keep-runlog", action="store_true",
                    help="keep each run's runlog/ (trace files; needs --keep to keep the case)")
     p.add_argument("--timeout", type=int, default=900, help="wall-clock limit of one run, seconds")
+    p.add_argument("--sim-arg", action="append", default=[],
+                   help="more arguments of the simulator itself, e.g. --sim-arg=--mtp-threads=8")
     args = p.parse_args(argv)
 
     variants = [v.split("=", 1) for v in (args.variant or ["new=/tmp/opencode/bin/new"])]
@@ -139,8 +141,8 @@ def main(argv):
             env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(d, "lib"))
             log = os.path.join(args.case_root, f"{name}.{v}.run.log")
             t0 = time.time()
-            rc = run([os.path.join(d, "ns3.44-ub-quick-example"), "--case-path=" + case_dir], log,
-                     env, args.timeout)
+            rc = run([os.path.join(d, "ns3.44-ub-quick-example"), "--case-path=" + case_dir]
+                     + args.sim_arg, log, env, args.timeout)
             wall = time.time() - t0
             drops = ""
             with open(log) as f:

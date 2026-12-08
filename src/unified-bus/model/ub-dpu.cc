@@ -1254,6 +1254,12 @@ UbDpu::HandleKvCcFrame(Ptr<Packet> packet, uint32_t outPort)
     {
         return true;
     }
+    if (KvQpDcqcnEnabled())
+    {
+        // Per-QP DCQCN: the CNP cuts the QP's rate; the word to the 1815e is that rate.
+        KvQpDcqcnCut(KvCreditKey(requester, kvHeader.GetQpn()), qp);
+        return true;
+    }
     const uint64_t recent = KvRecentForwarded(qp);
     const uint64_t sized = static_cast<uint64_t>(static_cast<double>(recent) * m_kvCnpFactor);
     // Never above the static credit (KvQpCreditCapBytes): the window may lower a credit, not
@@ -1266,6 +1272,77 @@ UbDpu::HandleKvCcFrame(Ptr<Packet> packet, uint32_t outPort)
         qp.creditChanged = true; // carried to the 1815e on the QP's next RDMA completion
     }
     return true;
+}
+
+bool
+UbDpu::KvQpDcqcnEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_QP_DCQCN", on) && on.Get();
+    }();
+    return enabled;
+}
+
+void
+UbDpu::KvQpDcqcnCut(uint64_t key, KvQpCredit& qp)
+{
+    // DCQCN multiplicative decrease on the QP's CNP: rate *= 1 - alpha / 2 and alpha moves
+    // toward 1, at most one cut per KvIpqcnCnpPeriod however many CNPs arrive. The rate starts
+    // at KvIpqcnLineRate and never falls below KvIpqcnMinRate; the word to the 1815e is the
+    // rate in Mbit/s, which sizes the QP's chain there.
+    const Time now = Simulator::Now();
+    const uint64_t lineRate = m_kvIpqcnLineRate.GetBitRate();
+    if (qp.credit == 0)
+    {
+        qp.credit = lineRate;
+        qp.dcqcnAlpha = 1.0 / 256.0;
+    }
+    if (qp.lastCnp > Time(0) && now - qp.lastCnp < m_kvIpqcnCnpPeriod)
+    {
+        return;
+    }
+    qp.lastCnp = now;
+    qp.bytesSinceCut = 0;
+    qp.credit = std::max(m_kvIpqcnMinRate.GetBitRate(),
+                         static_cast<uint64_t>(static_cast<double>(qp.credit) *
+                                               (1.0 - qp.dcqcnAlpha / 2.0)));
+    qp.dcqcnAlpha = (1.0 - m_kvIpqcnAlphaGain) * qp.dcqcnAlpha + m_kvIpqcnAlphaGain;
+    qp.creditChanged = true;
+    if (!qp.rateEvent.IsPending())
+    {
+        qp.rateEvent =
+            Simulator::Schedule(m_kvIpqcnTimer, &UbDpu::KvQpDcqcnIncrease, this, key);
+    }
+}
+
+void
+UbDpu::KvQpDcqcnIncrease(uint64_t key)
+{
+    // DCQCN rate increase event: KvIpqcnRateHai once KvIpqcnByteThreshold left the QP since
+    // its last cut, else KvIpqcnRateAi; back at the line rate the timer stops and alpha resets.
+    const auto it = m_kvQpCredit.find(key);
+    if (it == m_kvQpCredit.end())
+    {
+        return;
+    }
+    KvQpCredit& qp = it->second;
+    qp.rateEvent = EventId();
+    const uint64_t lineRate = m_kvIpqcnLineRate.GetBitRate();
+    const uint64_t step = qp.bytesSinceCut >= m_kvIpqcnByteThreshold
+                              ? m_kvIpqcnRateHai.GetBitRate()
+                              : m_kvIpqcnRateAi.GetBitRate();
+    qp.credit = std::min(qp.credit + step, lineRate);
+    if (qp.credit >= lineRate)
+    {
+        qp.dcqcnAlpha = 1.0 / 256.0;
+    }
+    else
+    {
+        qp.rateEvent =
+            Simulator::Schedule(m_kvIpqcnTimer, &UbDpu::KvQpDcqcnIncrease, this, key);
+    }
+    qp.creditChanged = true;
 }
 
 void
@@ -1338,7 +1415,8 @@ UbDpu::KvPressOnPfcPause(uint32_t portId, uint8_t vl)
         {
             const uint32_t requester =
                 m_kvCreditPerQp ? static_cast<uint32_t>(entry.first >> 32) : static_cast<uint32_t>(entry.first);
-            QueueKvCredit(qp.asuPort, qp.ubVl, qp.asuNode, requester, qp.lastQpn, qp.credit);
+            const uint64_t word = KvQpDcqcnEnabled() ? qp.credit / 1000000ULL : qp.credit;
+            QueueKvCredit(qp.asuPort, qp.ubVl, qp.asuNode, requester, qp.lastQpn, word);
             qp.creditChanged = false;
         }
     }
@@ -1350,6 +1428,10 @@ UbDpu::RecomputeKvQpCredit()
     if (!KvCcEnabled())
     {
         return;
+    }
+    if (KvQpDcqcnEnabled())
+    {
+        return; // the QP's word is its DCQCN rate: only its CNPs and increase timer move it
     }
     if (m_kvCreditIncast)
     {
@@ -1414,6 +1496,7 @@ UbDpu::RecomputeKvQpCredit()
 void
 UbDpu::KvCountForwarded(KvQpCredit& qp, uint64_t bytes)
 {
+    qp.bytesSinceCut += bytes; // the byte counter of the per-QP DCQCN rate
     const Time slice = m_kvCnpWindow / static_cast<int64_t>(KV_WINDOW_SLICES);
     if (slice.IsZero())
     {
@@ -1813,8 +1896,10 @@ UbDpu::HandleKvAck(Ptr<Packet> packet, uint32_t outPort)
         KvQpCredit& qp = m_kvQpCredit[KvCreditKey(requester, qpn)];
         if (qp.known && qp.creditChanged)
         {
+            // The per-QP DCQCN word is the rate in Mbit/s (the credit field is 32 bits).
+            const uint64_t word = KvQpDcqcnEnabled() ? qp.credit / 1000000ULL : qp.credit;
             if (!SendKvCredit(asu->second.second, kvHeader.GetVl(), asu->second.first, requester, qpn,
-                              true, qp.credit))
+                              true, word))
             {
                 utils::UbUtils::RecordRuntimePacketDrop("1825 KV credit egress full");
             }
@@ -2072,7 +2157,7 @@ UbDpu::TryKvDoorbell(uint8_t vl)
                             // (the floor of its credit is so many of the IO it is pushing, not of
                             // the longest IO it ever pushed).
                             KvQpCredit& qp = m_kvQpCredit[KvCreditKey(front.kvNpu, front.kvQpn)];
-                            if (!qp.known)
+                            if (!qp.known && !KvQpDcqcnEnabled()) // the DCQCN word starts at 0 = line rate
                             {
                                 qp.credit = m_kvQpCreditCapBytes;
                             }

@@ -213,6 +213,11 @@ class UbDpu : public UbSwitch
         uint32_t asuPort{0};
         uint8_t ubVl{0};
         uint32_t lastQpn{0};
+        // Per-QP DCQCN (UB_KV_QP_DCQCN): the QP's rate the 1825 computes as DCQCN does, in bps;
+        // it travels to the 1815e in the credit word (Mbps) and sizes the QP's chain there.
+        double dcqcnAlpha{1.0 / 256.0};
+        uint64_t bytesSinceCut{0};
+        EventId rateEvent;
     };
     static constexpr size_t KV_WINDOW_SLICES = 8;
     std::map<uint64_t, KvQpCredit> m_kvQpCredit;        // (requester, QPN) -> scheme 1 state
@@ -233,6 +238,10 @@ class UbDpu : public UbSwitch
     std::set<uint32_t> m_kvCompletedTasks;
 
     bool HandleKvCcFrame(Ptr<Packet> packet, uint32_t outPort);
+    static bool KvQpDcqcnEnabled();
+    // Per-QP DCQCN: the multiplicative decrease on the QP's CNP and one timer-driven increase.
+    void KvQpDcqcnCut(uint64_t key, KvQpCredit& qp);
+    void KvQpDcqcnIncrease(uint64_t key);
     static bool KvCcEnabled();
     static bool KvPfcBpEnabled();
     void KvWqeRelease(uint64_t bytes, uint8_t vl);

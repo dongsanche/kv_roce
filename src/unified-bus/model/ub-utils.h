@@ -639,6 +639,16 @@ private:
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
 
+    ns3::GlobalValue g_kv_qp_dcqcn =
+        ns3::GlobalValue("UB_KV_QP_DCQCN",
+                         "1825 per-QP DCQCN rate: the 1825 keeps a DCQCN sending rate per QP "
+                         "(cut on the QP's CNPs, raised by timer and byte counter, as the IPQCN "
+                         "parameters give) and carries it to the 1815e on the QP's completions; "
+                         "the 1815e sizes that QP's chain from it: rate x NAND cycle / 2. Needs "
+                         "UB_KV_CC and per-QP chains (UbController::KvChainGranularity = QP).",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+
     ns3::GlobalValue g_kv_node_credit =
         ns3::GlobalValue("UB_KV_NODE_CREDIT",
                          "KV-push node credit (base scheme): the 1825 only reports a requester QP's "

@@ -170,6 +170,7 @@ public:
     static bool KvInflightCapEnabled();
     // UB_KV_ACK_CREDIT with the in-flight cap: the cap is sized by the node credit formula.
     static bool KvAckCreditEnabled();
+    static bool KvQpDcqcnEnabled();
     // An ack of the requester carried the 1825's word: senders and congestion.
     void KvAckInfo(uint32_t requester, uint64_t word);
     // Congestion reported for the requester: alpha is halved at most once per KvNodeCnpPeriod.

@@ -1671,6 +1671,16 @@ UbController::KvIoFifo()
 }
 
 bool
+UbController::KvQpDcqcnEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_QP_DCQCN", on) && on.Get();
+    }();
+    return enabled;
+}
+
+bool
 UbController::KvInflightGateSsd()
 {
     static const bool enabled = []() {
@@ -2398,8 +2408,7 @@ UbController::KvQueueCheck()
 
 void
 UbController::OnKvCredit(uint32_t requester, uint32_t qpn, uint64_t total)
-{
-    // The 1825 resizes a QP's credit: what running IOs hold stays charged, the rest of the new
+{    // The 1825 resizes a QP's credit: what running IOs hold stays charged, the rest of the new
     // size is free (a smaller size may leave the IOs over-committed until their reads finish).
     const int64_t size = static_cast<int64_t>(total);
     if (qpn == UB_KV_CREDIT_GLOBAL)
@@ -2419,6 +2428,18 @@ UbController::OnKvCredit(uint32_t requester, uint32_t qpn, uint64_t total)
         KvChainFree(key); // applies the configured size on first use
         KvChain& chain = m_kvChains[key];
         int64_t sized = size;
+        if (KvQpDcqcnEnabled())
+        {
+            // The word is the 1825's DCQCN rate of the QP in Mbit/s: the QP's chain may hold the
+            // rate for half a NAND cycle (what the SSD reads meanwhile), never more than the
+            // node credit's cap or the static chain credit, never less than two units.
+            const double bytes = static_cast<double>(total) * 1e6 / 8.0 *
+                                 m_kvNandCycle.GetSeconds() / 2.0;
+            sized = std::clamp<int64_t>(static_cast<int64_t>(bytes),
+                                        static_cast<int64_t>(2 * m_kvSsdReadUnitBytes),
+                                        static_cast<int64_t>(std::min(m_kvCcMaxCreditBytes,
+                                                                      m_kvChainCreditBytes)));
+        }
         if (m_kvNodeCredit && m_kvChainGranularity == KV_CHAIN_NODE)
         {
             // Both schemes on one chain: the node credit is the size, scheme 1 only bounds it.

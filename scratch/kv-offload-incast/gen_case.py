@@ -178,6 +178,7 @@ global UB_UNION_STATIC_INGRESS_MAP "{union_static_map}"
 global UB_PULL_MODE "{pull_mode}"
 global UB_KV_PUSH_MODE "{kv_push_mode}"
 global UB_KV_CC "{kv_cc}"
+global UB_KV_QP_DCQCN "{kv_qp_dcqcn}"
 global UB_KV_IPQCN "{kv_ipqcn}"
 global UB_KV_NODE_CREDIT "{kv_node_credit}"
 global UB_KV_INFLIGHT_CAP "{kv_inflight_cap}"
@@ -229,9 +230,9 @@ global UB_UNION_DCQCN_PMAX "{union_pmax}"
 global UB_TRACE_ENABLE "true"
 global UB_TASK_TRACE_ENABLE "true"
 global UB_PACKET_TRACE_ENABLE "false"
-global UB_PORT_TRACE_ENABLE "true"
+global UB_PORT_TRACE_ENABLE "{port_trace_enable}"
 global UB_RECORD_PKT_TRACE "false"
-global UB_FLOW_CONTROL_TRACE_ENABLE "true"
+global UB_FLOW_CONTROL_TRACE_ENABLE "{fc_trace_enable}"
 global UB_SSD_TRACE_ENABLE "true"
 global UB_CONGESTION_CONTROL_TRACE_ENABLE "{cc_trace_enable}"
 
@@ -396,6 +397,160 @@ def gen_inference_traffic(npu_ids, asu_ids, prompt_tokens, decode_steps, tflops,
     return rows
 
 
+def ports_with_metrics(ports, metric):
+    return " ".join(str(p) for p in ports), " ".join(str(metric) for _ in ports)
+
+
+
+def build_spine_leaf(args):
+    """Chassis of two 1825s under ASU-side leaves, NPUs under NPU-side leaves, spines between.
+
+    A chassis holds `asus_per_chassis` ASUs with two ports each; port j of an ASU goes to
+    1825 j of its chassis, so one 1825 faces `asus_per_chassis` ASU ports. The 1825s of a
+    chassis connect with `gw_leaf_links` links each to the chassis' ASU-side leaf switch,
+    `chassis_per_asu_leaf` chassis share one. Every leaf connects to every spine with
+    `leaf_spine_links` links, and the NPUs are spread evenly over the NPU-side leaves.
+    """
+    per_chassis, chassis_count = args.asus_per_chassis, args.chassis_count
+    spine_count, npu_leaf_count = args.spine_count, args.npu_leaf_count
+    if chassis_count < 1 or per_chassis < 1:
+        sys.exit("--chassis-count and --asus-per-chassis must be at least 1")
+    if args.asu_count != chassis_count * per_chassis:
+        sys.exit("--asu-count must equal --chassis-count x --asus-per-chassis with --topology spine-leaf")
+    if chassis_count % args.chassis_per_asu_leaf:
+        sys.exit("--chassis-count must be a multiple of --chassis-per-asu-leaf")
+    if args.npu_count % npu_leaf_count or npu_leaf_count < 1 or spine_count < 1:
+        sys.exit("--npu-count must be a multiple of --npu-leaf-count (at least 1); --spine-count >= 1")
+    asu_leaf_count = chassis_count // args.chassis_per_asu_leaf
+    chassis_per_leaf = args.chassis_per_asu_leaf
+    gw_links, up_links = args.gw_leaf_links, args.leaf_spine_links
+    asu_port_count = 2  # one port to each of the two 1825s of the ASU's chassis
+
+    asu_ids = list(range(args.asu_count))
+    gw_base = args.asu_count
+    gw_ids = [gw_base + 2 * c + j for c in range(chassis_count) for j in range(asu_port_count)]
+    asu_leaf_base = gw_base + 2 * chassis_count
+    asu_leaf_ids = list(range(asu_leaf_base, asu_leaf_base + asu_leaf_count))
+    spine_base = asu_leaf_base + asu_leaf_count
+    spine_ids = list(range(spine_base, spine_base + spine_count))
+    npu_leaf_base = spine_base + spine_count
+    npu_leaf_ids = list(range(npu_leaf_base, npu_leaf_base + npu_leaf_count))
+    npu_ids = list(range(npu_leaf_base + npu_leaf_count,
+                         npu_leaf_base + npu_leaf_count + args.npu_count))
+    leaf_count = asu_leaf_count + npu_leaf_count
+
+    def gw_of(asu_id, port):
+        return gw_base + 2 * (asu_id // per_chassis) + port
+
+    def asu_leaf_of(asu_id):
+        return asu_leaf_ids[(asu_id // per_chassis) // chassis_per_leaf]
+
+    def npu_leaf_of(npu_id):
+        return npu_leaf_ids[(npu_id - npu_ids[0]) * npu_leaf_count // args.npu_count]
+
+    def asu_leaf_down_port(asu_id, port, k):
+        chassis = asu_id // per_chassis
+        return ((chassis % chassis_per_leaf) * asu_port_count + port) * gw_links + k
+
+    def up_port(leaf_id, spine_idx, k):
+        leaf_idx = (leaf_id - asu_leaf_base) if leaf_id < npu_leaf_base \
+            else asu_leaf_count + (leaf_id - npu_leaf_base)
+        down = (chassis_per_leaf * asu_port_count * gw_links if leaf_id < npu_leaf_base
+                else args.npu_count // npu_leaf_count)
+        return down + spine_idx * up_links + k
+
+    asu_leaf_port_count = chassis_per_leaf * asu_port_count * gw_links + spine_count * up_links
+    npu_leaf_port_count = args.npu_count // npu_leaf_count + spine_count * up_links
+
+    node_rows = [["nodeId", "nodeType", "portNum", "allocationDelay", "forwardDelay",
+                  "rocePortCount", "flowControl"]]
+    for nid in asu_ids:
+        node_rows.append([nid, "DEVICE", asu_port_count, "1ns", "", "", ""])
+    # The ASU ports face the 1825 directly (no bus union): CBFC credit is granted by the 1825.
+    for nid in gw_ids:
+        node_rows.append([nid, "DPU", per_chassis + gw_links, "1ns", "", gw_links, ""])
+    for nid in asu_leaf_ids:
+        node_rows.append([nid, "SWITCH", asu_leaf_port_count, "1ns", "", "", "PFC_DYNAMIC"])
+    for nid in spine_ids:
+        node_rows.append([nid, "SWITCH", leaf_count * up_links, "1ns", "", "", "PFC_DYNAMIC"])
+    for nid in npu_leaf_ids:
+        node_rows.append([nid, "SWITCH", npu_leaf_port_count, "1ns", "", "", "PFC_DYNAMIC"])
+    for nid in npu_ids:
+        node_rows.append([nid, "DEVICE", 1, "1ns", "", "", "PFC_DYNAMIC"])
+
+    topo_rows = [["nodeId1", "portId1", "nodeId2", "portId2", "bandwidth", "delay"]]
+    for asu_id in asu_ids:
+        for port in range(asu_port_count):
+            topo_rows.append([asu_id, port, gw_of(asu_id, port), asu_id % per_chassis,
+                              args.asu_bw, "20ns"])
+    for c in range(chassis_count):
+        for port in range(asu_port_count):
+            for k in range(gw_links):
+                gw_id = gw_base + 2 * c + port
+                topo_rows.append([gw_id, per_chassis + k, asu_leaf_ids[c // chassis_per_leaf],
+                                  asu_leaf_down_port(c * per_chassis, port, k), args.fabric_bw,
+                                  "20ns"])
+    for leaf_idx, leaf_id in enumerate(asu_leaf_ids + npu_leaf_ids):
+        for s, spine_id in enumerate(spine_ids):
+            for k in range(up_links):
+                topo_rows.append([leaf_id, up_port(leaf_id, s, k), spine_id,
+                                  leaf_idx * up_links + k, args.fabric_bw, "20ns"])
+    for nidx, npu_id in enumerate(npu_ids):
+        topo_rows.append([npu_leaf_of(npu_id), nidx % (args.npu_count // npu_leaf_count),
+                          npu_id, 0, args.npu_bw, "20ns"])
+
+    rt_rows = [["nodeId", "dstNodeId", "dstPortId", "outPorts", "metrics"]]
+    asu_out, asu_metric = ports_with_metrics(range(asu_port_count), 4)
+    for asu_id in asu_ids:
+        for npu_id in npu_ids:
+            rt_rows.append([asu_id, npu_id, 0, asu_out, asu_metric])
+    for asu_id in asu_ids:
+        for port in range(asu_port_count):
+            # The 1825 answers a request on the ASU port it came from, like the RoCE switches
+            # route on the ASU port to pick the 1825 behind it.
+            rt_rows.append([gw_of(asu_id, port), asu_id, port, asu_id % per_chassis, 1])
+    gw_out, gw_metric = ports_with_metrics(range(per_chassis, per_chassis + gw_links), 1)
+    for gw_id in gw_ids:
+        for npu_id in npu_ids:
+            rt_rows.append([gw_id, npu_id, 0, gw_out, gw_metric])
+    for asu_id in asu_ids:
+        leaf_id = asu_leaf_of(asu_id)
+        for port in range(asu_port_count):
+            downs, down_metrics = ports_with_metrics(
+                [asu_leaf_down_port(asu_id, port, k) for k in range(gw_links)], 1)
+            rt_rows.append([leaf_id, asu_id, port, downs, down_metrics])
+        ups = [up_port(leaf_id, s, k) for s in range(spine_count) for k in range(up_links)]
+        leaf_out, leaf_metric = ports_with_metrics(ups, 1)
+        for npu_id in npu_ids:
+            rt_rows.append([leaf_id, npu_id, 0, leaf_out, leaf_metric])
+    for leaf_id in npu_leaf_ids:
+        ups = [up_port(leaf_id, s, k) for s in range(spine_count) for k in range(up_links)]
+        leaf_out, leaf_metric = ports_with_metrics(ups, 1)
+        for asu_id in asu_ids:
+            for port in range(asu_port_count):
+                rt_rows.append([leaf_id, asu_id, port, leaf_out, leaf_metric])
+        for nidx, npu_id in enumerate(npu_ids):
+            if npu_leaf_of(npu_id) == leaf_id:
+                rt_rows.append([leaf_id, npu_id, 0,
+                                nidx % (args.npu_count // npu_leaf_count), 1])
+    for spine_idx, spine_id in enumerate(spine_ids):
+        for asu_id in asu_ids:
+            leaf_idx = asu_leaf_ids.index(asu_leaf_of(asu_id))
+            spine_out, spine_metric = ports_with_metrics(
+                [leaf_idx * up_links + k for k in range(up_links)], 1)
+            for port in range(asu_port_count):
+                rt_rows.append([spine_id, asu_id, port, spine_out, spine_metric])
+        for nidx, npu_id in enumerate(npu_ids):
+            leaf_idx = asu_leaf_count + npu_leaf_ids.index(npu_leaf_of(npu_id))
+            spine_out, spine_metric = ports_with_metrics(
+                [leaf_idx * up_links + k for k in range(up_links)], 1)
+            rt_rows.append([spine_id, npu_id, 0, spine_out, spine_metric])
+    for npu_id in npu_ids:
+        for asu_id in asu_ids:
+            for port in range(asu_port_count):
+                rt_rows.append([npu_id, asu_id, port, 0, 4])
+    return node_rows, topo_rows, rt_rows, asu_port_count, asu_ids, npu_ids
+
 def main(argv):
     p = argparse.ArgumentParser()
     p.add_argument("--output-dir", required=True)
@@ -403,6 +558,29 @@ def main(argv):
     p.add_argument("--npu-count", type=int, default=8,
                    help="number of NPU servers; 8 makes the switch bandwidth 1:1, fewer oversubscribe (incast)")
     p.add_argument("--union-count", type=int, default=2)
+    p.add_argument("--topology", default="single-switch", choices=["single-switch", "spine-leaf"],
+                   help="single-switch (default): ASUs -> unions -> 1825s -> one RoCE switch -> "
+                        "NPUs; spine-leaf: chassis of two 1825s each facing asus-per-chassis ASU "
+                        "ports, the chassis under ASU-side leaves, the NPUs under NPU-side leaves, "
+                        "every leaf connected to every spine")
+    p.add_argument("--chassis-count", type=int, default=4,
+                   help="spine-leaf: number of chassis (two 1825s and asus-per-chassis ASUs each)")
+    p.add_argument("--asus-per-chassis", type=int, default=4,
+                   help="spine-leaf: ASUs per chassis; each has one port to each of the two 1825s, "
+                        "so it is also the number of ASU ports one 1825 faces")
+    p.add_argument("--chassis-per-asu-leaf", type=int, default=1,
+                   help="spine-leaf: chassis sharing one ASU-side leaf switch")
+    p.add_argument("--npu-leaf-count", type=int, default=4,
+                   help="spine-leaf: NPU-side leaf switches, the NPUs spread evenly over them")
+    p.add_argument("--spine-count", type=int, default=4, help="spine-leaf: spine switches")
+    p.add_argument("--leaf-spine-links", type=int, default=2,
+                   help="spine-leaf: links between each leaf and each spine")
+    p.add_argument("--gw-leaf-links", type=int, default=2,
+                   help="spine-leaf: links between each 1825 and its ASU-side leaf")
+    p.add_argument("--no-port-trace", action="store_true",
+                   help="do not write PortTrace files (large topologies)")
+    p.add_argument("--no-fc-trace", action="store_true",
+                   help="do not write PfcDynamicTrace/CbfcTrace files")
     p.add_argument("--asu-bw", default="200Gbps")
     p.add_argument("--fabric-bw", default="400Gbps")
     p.add_argument("--npu-bw", default="200Gbps",
@@ -573,6 +751,11 @@ def main(argv):
                    help="1815e request queue: an IO takes its credit one 4KB unit at a time instead "
                         "of its whole length, so the credit may be smaller than an IO (down to "
                         "nothing) and bounds each chain's unacknowledged bytes")
+    p.add_argument("--kv-qp-dcqcn", action="store_true",
+                   help="1825 per-QP DCQCN rate: the 1825 keeps a DCQCN rate per QP (its CNPs cut "
+                        "it, the IPQCN timer and byte-counter parameters raise it) and carries it "
+                        "to the 1815e on the QP's completions; the 1815e sizes that QP's chain "
+                        "from it (rate x NAND cycle / 2). Turns on --kv-cc and per-QP chains")
     p.add_argument("--kv-cc", action="store_true",
                    help="KV-push congestion scheme 1: the NPU echoes CNPs for FECN-marked data, "
                         "the 1825 turns them into a per-QP byte credit carried on the CQE, and "
@@ -785,6 +968,9 @@ def main(argv):
                         "--incast-wave-gap whatever the earlier waves are doing")
     p.add_argument("--incast-wave-gap", default="",
                    help="incast: start interval between the --incast-waves waves, e.g. '200us'")
+    p.add_argument("--incast-asus-per-npu", type=int, default=0,
+                   help="incast with --incast-phases: each NPU reads only this many ASUs "
+                        "(NPU i reads ASUs i, i+1, ...; 0 = every ASU)")
     p.add_argument("--shuffle-seed", type=int, default=None,
                    help="incast: shuffle each NPU's read order with this seed instead of "
                         "listing them grouped by ASU (KV blocks are hash-spread over the "
@@ -794,6 +980,12 @@ def main(argv):
                         "per token, re-issued once the granted WQE's data fully crosses the "
                         "1825); 1815e-side CBFC credit is unbound (pull tokens bind)")
     args = p.parse_args(argv)
+    if args.kv_qp_dcqcn:
+        args.kv_cc = True  # the CNPs of a QP reach the 1825's per-QP state and its completions carry the word
+        args.kv_chain_granularity = "qp"
+        # The chain is sized from the rate (rate x NAND cycle / 2), which may be below one WQE:
+        # the IOs then take it one 4KB unit at a time, as with the in-flight cap.
+        args.kv_charge_per_unit = True
     if args.kv_ack_credit:
         args.kv_inflight_cap = True  # the ack credit sizes the in-flight cap; the 1825's per-flow
         # reservation stays the in-flight cap's (share * 5us + margin): it bounds how many
@@ -815,7 +1007,8 @@ def main(argv):
     asu_bw_gbps = parse_bw_gbps(args.asu_bw)
     fabric_bw_gbps = parse_bw_gbps(args.fabric_bw)
     gateway_port_count = (args.asu_count * asu_bw_gbps) // fabric_bw_gbps
-    if gateway_port_count < 1 or args.asu_count * asu_bw_gbps % fabric_bw_gbps != 0:
+    if args.topology != "spine-leaf" and (
+            gateway_port_count < 1 or args.asu_count * asu_bw_gbps % fabric_bw_gbps != 0):
         sys.exit("asu_count * asu_bw must be a positive multiple of fabric_bw")
 
     high_asu_count = args.high_asu_count if args.high_asu_count is not None else args.asu_count // 2
@@ -875,40 +1068,40 @@ def main(argv):
 
     # routing_table.csv. Each ASU port j is reachable only through union j; the ASU
     # reaches the NPU through either port (ECMP across its two unions).
-    def ports_with_metrics(ports, metric):
-        return " ".join(str(p) for p in ports), " ".join(str(metric) for _ in ports)
-
     rt_rows = [["nodeId", "dstNodeId", "dstPortId", "outPorts", "metrics"]]
     asu_out, asu_metric = ports_with_metrics(range(asu_port_count), 4)
-    for asu_id in asu_ids:
+    if args.topology == "spine-leaf":
+        node_rows, topo_rows, rt_rows, asu_port_count, asu_ids, npu_ids = build_spine_leaf(args)
+    else:
+        for asu_id in asu_ids:
+            for npu_id in npu_ids:
+                rt_rows.append([asu_id, npu_id, 0, asu_out, asu_metric])
+        for uidx, union_id in enumerate(union_ids):
+            for asu_id in asu_ids:
+                rt_rows.append([union_id, asu_id, uidx, asu_id, 1])
+            gw_ports = list(range(args.asu_count, args.asu_count + gateway_port_count))
+            gw_out, gw_metric = ports_with_metrics(gw_ports, 2)
+            for npu_id in npu_ids:
+                rt_rows.append([union_id, npu_id, 0, gw_out, gw_metric])
+        for gidx, gw_id in enumerate(gw_ids):
+            for asu_id in asu_ids:
+                rt_rows.append([gw_id, asu_id, gidx, 0, 2])
+            roce_ports = list(range(gateway_port_count, 2 * gateway_port_count))
+            roce_out, roce_metric = ports_with_metrics(roce_ports, 1)
+            for npu_id in npu_ids:
+                rt_rows.append([gw_id, npu_id, 0, roce_out, roce_metric])
+        for gidx in range(args.union_count):
+            for asu_id in asu_ids:
+                sw_gw = list(range(gidx * gateway_port_count, (gidx + 1) * gateway_port_count))
+                sw_out, sw_metric = ports_with_metrics(sw_gw, 3)
+                rt_rows.append([roce_switch_id, asu_id, gidx, sw_out, sw_metric])
+        for nidx, npu_id in enumerate(npu_ids):
+            rt_rows.append([roce_switch_id, npu_id, 0,
+                            args.union_count * gateway_port_count + nidx, 1])
         for npu_id in npu_ids:
-            rt_rows.append([asu_id, npu_id, 0, asu_out, asu_metric])
-    for uidx, union_id in enumerate(union_ids):
-        for asu_id in asu_ids:
-            rt_rows.append([union_id, asu_id, uidx, asu_id, 1])
-        gw_ports = list(range(args.asu_count, args.asu_count + gateway_port_count))
-        gw_out, gw_metric = ports_with_metrics(gw_ports, 2)
-        for npu_id in npu_ids:
-            rt_rows.append([union_id, npu_id, 0, gw_out, gw_metric])
-    for gidx, gw_id in enumerate(gw_ids):
-        for asu_id in asu_ids:
-            rt_rows.append([gw_id, asu_id, gidx, 0, 2])
-        roce_ports = list(range(gateway_port_count, 2 * gateway_port_count))
-        roce_out, roce_metric = ports_with_metrics(roce_ports, 1)
-        for npu_id in npu_ids:
-            rt_rows.append([gw_id, npu_id, 0, roce_out, roce_metric])
-    for gidx in range(args.union_count):
-        for asu_id in asu_ids:
-            sw_gw = list(range(gidx * gateway_port_count, (gidx + 1) * gateway_port_count))
-            sw_out, sw_metric = ports_with_metrics(sw_gw, 3)
-            rt_rows.append([roce_switch_id, asu_id, gidx, sw_out, sw_metric])
-    for nidx, npu_id in enumerate(npu_ids):
-        rt_rows.append([roce_switch_id, npu_id, 0,
-                        args.union_count * gateway_port_count + nidx, 1])
-    for npu_id in npu_ids:
-        for asu_id in asu_ids:
-            for port in range(asu_port_count):
-                rt_rows.append([npu_id, asu_id, port, 0, 4])
+            for asu_id in asu_ids:
+                for port in range(asu_port_count):
+                    rt_rows.append([npu_id, asu_id, port, 0, 4])
 
     # transport_channel.csv: one TP channel per (ASU port, NPU).
     tc_rows = [["nodeId1", "portId1", "tpn1", "nodeId2", "portId2", "tpn2",
@@ -984,8 +1177,18 @@ def main(argv):
             sys.exit("--incast-waves must be at least 1")
         if args.incast_waves > 1 and not wave_gap_ns:
             sys.exit("--incast-waves > 1 needs --incast-wave-gap")
+        if not 0 <= args.incast_asus_per_npu <= len(asu_ids):
+            sys.exit("--incast-asus-per-npu must be between 0 and the ASU count")
+        asus_per_npu = args.incast_asus_per_npu or len(asu_ids)
+        # NPU i reads ASUs i, i+1, ...; without --incast-asus-per-npu the order stays 0, 1, ...
+        asus_of = [[(npu_idx + j) % len(asu_ids) if args.incast_asus_per_npu else j
+                    for j in range(asus_per_npu)]
+                   for npu_idx in range(len(npu_ids))]
         for npu_idx, npu_id in enumerate(npu_ids):
-            for asu_idx, asu_id in enumerate(asu_ids):
+            # With fewer ASUs than NPUs' share the ASUs of a NPU follow from the NPU's own index,
+            # so every ASU serves as many NPUs.
+            for asu_idx in asus_of[npu_idx]:
+                asu_id = asu_ids[asu_idx]
                 pri = priority_for_asu(asu_idx)
                 for port in range(asu_port_count):
                     if not phases:
@@ -1059,6 +1262,7 @@ def main(argv):
                                                   kv_max_retrans=args.kv_max_retrans,
                                                   kv_request_queue_cap=args.kv_request_queue_cap,
                                                   kv_cc="true" if args.kv_cc else "false",
+                                                  kv_qp_dcqcn="true" if args.kv_qp_dcqcn else "false",
                                                   kv_ipqcn="true" if args.kv_ipqcn else "false",
                                                   kv_ipqcn_cnp_period=args.kv_ipqcn_cnp_period,
                                                   kv_ipqcn_alpha_gain=args.kv_ipqcn_alpha_gain,
@@ -1156,11 +1360,20 @@ def main(argv):
                                                   union_kmin=args.union_kmin,
                                                   union_kmax=args.union_kmax,
                                                   union_pmax=args.union_pmax,
-                                                  cc_trace_enable="true" if args.cc_trace else "false"))
-
-    print(f"Generated case in {args.output_dir}: {args.asu_count} ASU, "
-          f"{args.union_count} union, {args.union_count} DPU, {args.npu_count} NPU "
-          f"({args.workload})")
+                                                  cc_trace_enable="true" if args.cc_trace else "false",
+                                                  port_trace_enable=("false" if args.no_port_trace
+                                                                     else "true"),
+                                                  fc_trace_enable=("false" if args.no_fc_trace
+                                                                   else "true")))
+    if args.topology == "spine-leaf":
+        print(f"Generated case in {args.output_dir}: {args.asu_count} ASU, "
+              f"{args.chassis_count} chassis x 2 DPU, {args.chassis_count // args.chassis_per_asu_leaf}"
+              f" ASU-side leaves, {args.spine_count} spines, {args.npu_leaf_count} NPU-side "
+              f"leaves, {args.npu_count} NPU ({args.workload})")
+    else:
+        print(f"Generated case in {args.output_dir}: {args.asu_count} ASU, "
+              f"{args.union_count} union, {args.union_count} DPU, {args.npu_count} NPU "
+              f"({args.workload})")
 
 
 if __name__ == "__main__":
