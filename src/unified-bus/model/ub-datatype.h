@@ -478,6 +478,8 @@ enum class KvOpcode : uint8_t {
     KV_ACK = 6,      // RDMA-write hardware ack of one KV_DATA frame {taskId, offset, qpn, length = bytes}.
                      // NPU -> 1825: the requester NIC acknowledges the write. The 1825 then acks the
                      // 1815e with the same frame, and the 1815e frees that frame's credit only then.
+    KV_UB_CNP = 7,    // 1825 -> ASU: a union switch FECN-marked this 1815e's KV data on {vl}
+                      // (UB_KV_CTP_CC); the 1815e's CTP rate control for that VL cuts its rate.
 };
 constexpr uint32_t UB_KV_CREDIT_GLOBAL = 0xFFFFFFFFu;
 // KV_ACK from the 1825 to a 1815e (UB_KV_ACK_CREDIT): kvAddr carries the 1825's word about the

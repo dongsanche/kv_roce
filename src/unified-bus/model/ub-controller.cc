@@ -1153,6 +1153,23 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
     }
     case KvOpcode::KV_CQE:
         break; // completions now travel from the 1815e to the requester
+    case KvOpcode::KV_UB_CNP:
+        // UB_KV_CTP_CC: the 1825 saw a union mark on this 1815e's KV data on that VL; the CTP
+        // sender rate control of every requester this 1815e pushes to on that VL reacts as to a
+        // CTP CNP.
+        if (KvCtpCcEnabled())
+        {
+            if (std::getenv("KVDBG_CTPCC"))
+            {
+                utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), sourceNodeId,
+                                               kv.GetVl(), "UBCNPRX", 0);
+            }
+            if (Ptr<UbCtpTransportService> service = GetCtpTransportService())
+            {
+                service->OnKvCnpReceived(sourceNodeId, kv.GetVl(), 1);
+            }
+        }
+        break;
     case KvOpcode::KV_CREDIT:
         // The 1825's completion of a 4KB RDMA message: resizes the QP's credit when it carries one.
         if (KvAsuQueueEnabled() && kv.GetKvAddr() != 0)
@@ -1173,6 +1190,16 @@ UbController::HandleKvFrame(Ptr<Packet> frame, uint32_t sourceNodeId, uint32_t i
     default:
         break;
     }
+}
+
+bool
+UbController::KvCtpCcEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_CTP_CC", on) && on.Get();
+    }();
+    return enabled;
 }
 
 bool
@@ -1748,11 +1775,76 @@ UbController::KvNodeCreditTotal(uint32_t requester) const
         return m_kvCcCreditBaseBytes + curcredit;
     }
     const Time rtt = it != m_kvNodeCc.end() ? KvBaseRtt(it->second) : m_kvNodeInitRtt;
-    const double bytes =
-        static_cast<double>(m_kvInflightShareBps.GetBitRate()) * rtt.GetSeconds() / 8.0;
+    // With the SSD read inside the credit (UB_KV_INFLIGHT_GATE_SSD) a unit holds its credit
+    // through the SSD access too: the 1815e's measured access time joins the round trip
+    // (UB_KV_INFLIGHT_SSD_TIME = avg | max over KvRttBaseWindow; off: the round trip alone).
+    const Time ssd = KvInflightSsdTime() != 0 ? KvSsdTimeEstimate() : Time(0);
+    const double bytes = static_cast<double>(m_kvInflightShareBps.GetBitRate()) *
+                         (rtt + ssd).GetSeconds() / 8.0;
+    uint64_t total = static_cast<uint64_t>(bytes) + m_kvInflightMarginBytes;
+    if (ssd > Time(0))
+    {
+        total = std::min(total, m_kvCcMaxCreditBytes);
+    }
     // Never below two units: a capped IO pushes its units one at a time.
-    return std::max<uint64_t>(static_cast<uint64_t>(bytes) + m_kvInflightMarginBytes,
-                              2 * m_kvSsdReadUnitBytes);
+    return std::max<uint64_t>(total, 2 * m_kvSsdReadUnitBytes);
+}
+
+int
+UbController::KvInflightSsdTime()
+{
+    static const int mode = []() {
+        StringValue value;
+        if (!GlobalValue::GetValueByNameFailSafe("UB_KV_INFLIGHT_SSD_TIME", value))
+        {
+            return 0;
+        }
+        return value.Get() == "max" ? 2 : value.Get() == "avg" ? 1 : 0;
+    }();
+    return mode;
+}
+
+Time
+UbController::KvSsdTimeEstimate() const
+{
+    if (KvInflightSsdTime() == 2)
+    {
+        return std::max(m_kvSsdWinMax, m_kvSsdPrevMax);
+    }
+    const uint64_t count = m_kvSsdWinCount + m_kvSsdPrevCount;
+    return count > 0 ? Seconds((m_kvSsdWinSum + m_kvSsdPrevSum) / static_cast<double>(count))
+                     : Time(0);
+}
+
+void
+UbController::KvSsdTimeSample(Time sojourn)
+{
+    const Time now = Simulator::Now();
+    if (m_kvSsdWinStart <= Time(0) || now - m_kvSsdWinStart > m_kvRttBaseWindow)
+    {
+        m_kvSsdPrevMax = m_kvSsdWinMax;
+        m_kvSsdPrevSum = m_kvSsdWinSum;
+        m_kvSsdPrevCount = m_kvSsdWinCount;
+        m_kvSsdWinStart = now;
+        m_kvSsdWinMax = Time(0);
+        m_kvSsdWinSum = 0.0;
+        m_kvSsdWinCount = 0;
+    }
+    m_kvSsdWinMax = std::max(m_kvSsdWinMax, sojourn);
+    m_kvSsdWinSum += sojourn.GetSeconds();
+    ++m_kvSsdWinCount;
+    // The credits follow the estimate once it moved by a sixteenth: what running units hold
+    // stays charged.
+    const int64_t estimate = KvSsdTimeEstimate().GetNanoSeconds();
+    const int64_t applied = m_kvSsdApplied.GetNanoSeconds();
+    if (applied <= 0 || estimate >= applied + applied / 16 || estimate <= applied - applied / 16)
+    {
+        m_kvSsdApplied = NanoSeconds(std::max<int64_t>(estimate, 1));
+        for (auto& node : m_kvNodeCc)
+        {
+            KvResizeNode(node.first);
+        }
+    }
 }
 
 bool
@@ -2543,6 +2635,10 @@ UbController::KvSubmitReadUnit(uint64_t taskKey, uint32_t unitIndex)
     }
     const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
     const uint64_t from = static_cast<uint64_t>(unitIndex) * unit;
+    if (KvInflightSsdTime() != 0)
+    {
+        m_kvSsdIssued[{taskKey, unitIndex}] = Simulator::Now();
+    }
     ssd->SubmitRead(static_cast<uint32_t>((taskKey >> 8) * 64 + (taskKey & 0xFF)),
                     std::min(unit, it->second.remaining - from),
                     MakeCallback(&UbController::OnKvReadUnit, this, taskKey, unitIndex),
@@ -2688,6 +2784,16 @@ UbController::KvSsdPump()
 void
 UbController::OnKvReadUnit(uint64_t taskKey, uint32_t unitIndex)
 {
+    if (KvInflightSsdTime() != 0)
+    {
+        const auto issued = m_kvSsdIssued.find({taskKey, unitIndex});
+        if (issued != m_kvSsdIssued.end())
+        {
+            const Time sojourn = Simulator::Now() - issued->second;
+            m_kvSsdIssued.erase(issued);
+            KvSsdTimeSample(sojourn);
+        }
+    }
     const auto it = m_kvPushTasks.find(taskKey);
     if (it == m_kvPushTasks.end())
     {
@@ -2920,11 +3026,25 @@ UbController::PumpKvPush(uint64_t taskKey)
                                         push.vl,
                                         RoutingType::PER_FLOW_SHORTEST_PATHS,
                                         UbDatalinkHeaderConfig::PACKET_CNA16);
+            // UB_KV_CTP_CC: the frame leaves under the CTP sender rate control of (requester, VL).
+            const bool ctpCc = KvCtpCcEnabled();
+            if (ctpCc && service->IsKvFrameLimited(push.dstNode, push.vl))
+            {
+                Simulator::Schedule(service->GetKvFrameWaitTime(push.dstNode, push.vl),
+                                    &UbController::PumpKvPush,
+                                    this,
+                                    taskKey);
+                return;
+            }
             if (!service->SendRawFrame(packet, port->GetIfIndex(), push.vl))
             {
                 // no link credit right now: the retry continues with the rest of this unit
                 Simulator::Schedule(MicroSeconds(1), &UbController::PumpKvPush, this, taskKey);
                 return;
+            }
+            if (ctpCc)
+            {
+                service->OnKvFrameSent(push.dstNode, push.vl, static_cast<uint32_t>(packet->GetSize()));
             }
             from += frameBytes;
             left -= frameBytes;

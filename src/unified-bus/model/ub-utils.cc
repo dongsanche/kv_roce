@@ -2390,6 +2390,27 @@ UbUtils::KvTaskCompletesNotify(uint32_t nodeId,
 }
 
 void
+UbUtils::KvQpRateNotify(uint32_t nodeId,
+                        uint32_t requester,
+                        uint32_t qpn,
+                        const char* event,
+                        uint64_t rateMbps)
+{
+    if (trace_path.empty())
+    {
+        return;
+    }
+    const string fileName = trace_path + "runlog/KvQpRateTrace_node_" + to_string(nodeId) + ".csv";
+    AppendCsvRow(fileName,
+                 "time_ps,event,npu,qpn,rate_mbps",
+                 CsvRow({std::to_string(Simulator::Now().GetPicoSeconds()),
+                         event,
+                         std::to_string(requester),
+                         std::to_string(qpn),
+                         std::to_string(rateMbps)}));
+}
+
+void
 UbUtils::KvTaskRereadNotify(uint32_t nodeId,
                             uint32_t taskId,
                             uint32_t qpn,
@@ -4417,6 +4438,11 @@ UbUtils::CreateNode(const std::vector<UbStructuredNodeConfig>& nodes,
             cc->SetAttributeFailSafe("KminBytes", unionKmin);
             cc->SetAttributeFailSafe("KmaxBytes", unionKmax);
             cc->SetAttributeFailSafe("Pmax", unionPmax);
+            BooleanValue unionPerVlMark;
+            if (GlobalValue::GetValueByNameFailSafe("UB_UNION_DCQCN_PER_VL_MARK", unionPerVlMark))
+            {
+                cc->SetAttributeFailSafe("PerVlMarking", unionPerVlMark);
+            }
             // Union-only channelized lane map (UB_UNION_STATIC_INGRESS_MAP): fixed
             // ASU-port -> gateway-egress lanes (bus union) instead of per-flow ECMP.
             StringValue unionLaneMap;

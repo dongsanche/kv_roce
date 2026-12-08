@@ -145,6 +145,9 @@ private:
     /// >1 = group this many VLs into one NL and mark by that NL's backlog (union-only DCQCN,
     /// causes two VLs in the same NL to share the congestion/marking decision).
     uint32_t m_vlPerNl{1};
+    /// Mark by the packet's own VL backlog only: a sibling VL in the same NL (or the port) never
+    /// gets a frame marked for backlog it did not build.
+    bool m_perVlMarking{false};
 };
 
 } // namespace ns3

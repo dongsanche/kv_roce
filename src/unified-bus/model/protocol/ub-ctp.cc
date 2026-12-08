@@ -1740,6 +1740,10 @@ UbCtpTransportService::OnCnpReceived(const UbCtpCongestionKey& key, uint8_t ecn)
     {
         return;
     }
+    if (std::getenv("KVDBG_CTPCC"))
+    {
+        utils::UbUtils::KvQpRateNotify(m_node == nullptr ? 999u : m_node->GetId(), key.dstNodeId, key.vl, "CTPCNPSTATE", m_ccEnabled ? GetOrCreateCongestionState(key).senderStarted : 0);
+    }
     CtpCongestionState& state = GetOrCreateCongestionState(key);
     if (!state.senderStarted)
     {
@@ -2167,6 +2171,63 @@ UbCtpTransportService::SendRawFrame(Ptr<Packet> packet, uint32_t outPort, uint8_
     queue->EnqueueData(packet);
     port->TriggerTransmit();
         return true;
+}
+
+namespace
+{
+// dstEntityId of the congestion states that pace KV-push frames (UB_KV_CTP_CC).
+constexpr uint32_t UB_KV_CTP_CC_ENTITY = 0xFFFFFFFFu;
+
+UbCtpCongestionKey
+KvFrameCongestionKey(uint32_t dstNodeId, uint8_t vl)
+{
+    UbCtpCongestionKey key;
+    key.dstNodeId = dstNodeId;
+    key.dstEntityId = UB_KV_CTP_CC_ENTITY; // never a CTP entity: KV frames keep their own states
+    key.vl = vl;
+    return key;
+}
+} // namespace
+
+bool
+UbCtpTransportService::IsKvFrameLimited(uint32_t dstNodeId, uint8_t vl)
+{
+    static uint32_t dbgLeft = 4;
+    if (std::getenv("KVDBG_CTPCC") && dbgLeft > 0)
+    {
+        --dbgLeft;
+        utils::UbUtils::KvQpRateNotify(m_node == nullptr ? 999u : m_node->GetId(), dstNodeId, vl, "CTPKVLIMIT", m_ccEnabled ? 1 : 0);
+    }
+    return IsCcLimited(KvFrameCongestionKey(dstNodeId, vl), 0);
+}
+
+Time
+UbCtpTransportService::GetKvFrameWaitTime(uint32_t dstNodeId, uint8_t vl)
+{
+    const CtpCongestionState& state = GetOrCreateCongestionState(KvFrameCongestionKey(dstNodeId, vl));
+    const Time now = Simulator::Now();
+    return state.nextAvailableSendTime > now ? state.nextAvailableSendTime - now : Time(0);
+}
+
+void
+UbCtpTransportService::OnKvFrameSent(uint32_t dstNodeId, uint8_t vl, uint32_t bytes)
+{
+    OnSenderDataPacketSent(KvFrameCongestionKey(dstNodeId, vl), bytes);
+}
+
+void
+UbCtpTransportService::OnKvCnpReceived(uint32_t gatewayNodeId, uint8_t vl, uint8_t ecn)
+{
+    (void)gatewayNodeId; // the 1825 is congested for everything this node sends it on that VL
+    // The KV frames are paced per requester (the destination of the data), the 1825's CNP is
+    // about the 1815e -> 1825 way as a whole: every requester's state on that VL reacts.
+    for (auto& [key, state] : m_congestionStates)
+    {
+        if (key.vl == vl && key.dstEntityId == UB_KV_CTP_CC_ENTITY && state.senderStarted)
+        {
+            OnCnpReceived(key, ecn);
+        }
+    }
 }
 
 bool

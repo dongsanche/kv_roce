@@ -2,7 +2,9 @@
 #include "ns3/ub-dcqcn.h"
 
 #include <limits>
+#include <cstdlib>
 
+#include "ns3/boolean.h"
 #include "ns3/double.h"
 #include "ns3/log.h"
 #include "ns3/random-variable-stream.h"
@@ -717,7 +719,13 @@ UbSwitchDcqcn::GetTypeId(void)
                           "(union-only DCQCN NL grouping).",
                           UintegerValue(1),
                           MakeUintegerAccessor(&UbSwitchDcqcn::m_vlPerNl),
-                          MakeUintegerChecker<uint32_t>(1, 16));
+                          MakeUintegerChecker<uint32_t>(1, 16))
+            .AddAttribute("PerVlMarking",
+                          "Mark by the packet's own VL backlog only, instead of the NL (VlPerNl) "
+                          "or out-port backlog.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&UbSwitchDcqcn::m_perVlMarking),
+                          MakeBooleanChecker());
     return tid;
 }
 
@@ -828,7 +836,14 @@ UbSwitchDcqcn::MaybeMarkPacket(uint32_t outPort, Ptr<Packet> p)
     uint64_t totalQueueOccupancy = 0;
     uint32_t vl = std::numeric_limits<uint32_t>::max();
     std::string vlBacklog;
-    if (m_vlPerNl > 1)
+    if (m_perVlMarking)
+    {
+        vl = dlPacketHeader.GetPacketVL();
+        totalQueueOccupancy =
+            m_switch->GetQueueManager()->GetOutPortVlBacklogBytes(outPort, vl);
+        vlBacklog = "vl" + std::to_string(vl) + "=" + std::to_string(totalQueueOccupancy);
+    }
+    else if (m_vlPerNl > 1)
     {
         // Union-only NL-grained DCQCN: mark by the NL's aggregate backlog, so every VL in the
         // NL (e.g. 2 VLs) shares the same congestion/marking decision.
@@ -860,6 +875,12 @@ UbSwitchDcqcn::MaybeMarkPacket(uint32_t outPort, Ptr<Packet> p)
         restoreHeaders();
         return;
     }
+    if (std::getenv("KVDBG_MARK"))
+    utils::UbUtils::KvQpRateNotify(m_switch->GetObject<Node>()->GetId(),
+                                   outPort,
+                                   0,
+                                   "MARK",
+                                   totalQueueOccupancy);
     cnaHeader.SetMode(DCQCN_FECN_MODE);
     cnaHeader.SetLocation(false);
     cnaHeader.SetFecn(DCQCN_FECN_LEVEL_MARKED);

@@ -591,6 +591,12 @@ private:
                          "Union-only DCQCN Kmax in bytes (matches UbSwitchDcqcn::KmaxBytes default).",
                          ns3::UintegerValue(204800),
                          ns3::MakeUintegerChecker<uint32_t>());
+    ns3::GlobalValue g_union_dcqcn_per_vl_mark =
+        ns3::GlobalValue("UB_UNION_DCQCN_PER_VL_MARK",
+                         "Union DCQCN marks a frame by its own VL's backlog only; when false the "
+                         "NL of two VLs shares one marking decision (VlPerNl).",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
     ns3::GlobalValue g_union_dcqcn_pmax =
         ns3::GlobalValue("UB_UNION_DCQCN_PMAX",
                          "Union-only DCQCN Pmax (marking probability at Kmax).",
@@ -717,6 +723,24 @@ private:
                          "DCQCN does on the CNPs the NPU sends for FECN-marked data.",
                          ns3::BooleanValue(false),
                          ns3::MakeBooleanChecker());
+
+    ns3::GlobalValue g_kv_ctp_cc =
+        ns3::GlobalValue("UB_KV_CTP_CC",
+                         "KV-push over the UB transport's congestion control: the 1815e paces its "
+                         "KV data frames per {requester, VL} with the CTP sender rate control, "
+                         "and the 1825 answers a union FECN mark on a KV data frame with a CNP "
+                         "to that 1815e that cuts its rate on that VL. The CTP rate control "
+                         "itself is switched by UbCtpTransportService::CcEnabled.",
+                         ns3::BooleanValue(false),
+                         ns3::MakeBooleanChecker());
+    ns3::GlobalValue g_kv_inflight_ssd_time =
+        ns3::GlobalValue("UB_KV_INFLIGHT_SSD_TIME",
+                         "In-flight cap with the SSD read inside the credit (UB_KV_INFLIGHT_GATE_SSD): "
+                         "the 1815e times its SSD reads and the statistic of the access time over "
+                         "the last round-trip base window joins the round trip that sizes the "
+                         "credit. avg: the mean; max: the greatest; off: the round trip alone.",
+                         ns3::StringValue("off"),
+                         ns3::MakeStringChecker());
 
     ns3::GlobalValue g_kv_pfc_bp =
         ns3::GlobalValue("UB_KV_PFC_BP",
@@ -1044,6 +1068,15 @@ private:
                                    uint32_t qpn,
                                    uint32_t fromSeq,
                                    uint32_t endSeq);
+    // Per-QP DCQCN (UB_KV_QP_DCQCN): the 1825's rate of a QP changed (CUT on its CNP, INC).
+  public:
+    static void KvQpRateNotify(uint32_t nodeId,
+                               uint32_t requester,
+                               uint32_t qpn,
+                               const char* event,
+                               uint64_t rateMbps);
+
+  private:
     // Ack credit (UB_KV_ACK_CREDIT): the in-flight cap of a requester changed, or the 1825
     // reported congestion for it. alpha is logged as its inverse (256 = 1/256).
   public:

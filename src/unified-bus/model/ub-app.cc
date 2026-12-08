@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "ub-app.h"
+#include <cstdlib>
 
 #include "ub-traffic-gen.h"
 
@@ -1276,6 +1277,10 @@ UbApp::HandleKvFrame(Ptr<Packet> frame,
             Simulator::Now() - rx.lastCnpTime >= m_kvCnpInterval)
         {
             SendKvCnp(taskId);
+        }
+        if (fecn && std::getenv("KVDBG_NP"))
+        {
+            utils::UbUtils::KvQpRateNotify(GetNode()->GetId(), 0, 0, "NPFECN", 0);
         }
         const uint32_t seq = kv.GetSeq();
         if (seq < rx.baseSeq || !rx.outOfOrder.insert(seq).second)

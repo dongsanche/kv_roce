@@ -218,6 +218,19 @@ class UbCtpTransportService : public Object
      * datalink/CNA/KV headers.
      */
     bool SendRawFrame(Ptr<Packet> packet, uint32_t outPort, uint8_t vl);
+
+    /**
+     * @brief KV-push frames under the CTP sender rate control (UB_KV_CTP_CC).
+     *
+     * The KV data frames of one 1815e to one requester on one VL are paced by one congestion
+     * state {requester, KV entity, VL}, with CTP's parameters and CNP reaction. A 1825's CNP
+     * cuts every started state of that VL: it reports the 1815e -> 1825 way, which all of the
+     * 1815e's frames on that VL take. All four are no-ops while CcEnabled is false.
+     */
+    bool IsKvFrameLimited(uint32_t dstNodeId, uint8_t vl);
+    Time GetKvFrameWaitTime(uint32_t dstNodeId, uint8_t vl);
+    void OnKvFrameSent(uint32_t dstNodeId, uint8_t vl, uint32_t bytes);
+    void OnKvCnpReceived(uint32_t gatewayNodeId, uint8_t vl, uint8_t ecn);
     uint32_t GetQueuedPacketCountForTest(const UbCtpEntityKey& key) const;
     uint32_t GetQueuedPacketCountForTest(const UbCtpEntityKey& key,
                                          uint32_t outPort,

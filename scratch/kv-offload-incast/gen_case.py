@@ -183,6 +183,7 @@ global UB_KV_IPQCN "{kv_ipqcn}"
 global UB_KV_NODE_CREDIT "{kv_node_credit}"
 global UB_KV_INFLIGHT_CAP "{kv_inflight_cap}"
 global UB_KV_INFLIGHT_GATE_SSD "{kv_inflight_gate_ssd}"
+global UB_KV_INFLIGHT_SSD_TIME "{kv_inflight_ssd_time}"
 global UB_KV_IO_FIFO "{kv_io_fifo}"
 global UB_KV_ACK_CREDIT "{kv_ack_credit}"
 default ns3::UbController::KvAckPortBps "{kv_ack_port_bps}"
@@ -220,12 +221,14 @@ default ns3::UbDpu::KvNpuSignalPeriod "{kv_npu_signal_period}"
 default ns3::UbDpu::KvNpuLineRate "{kv_npu_line_rate}"
 global UB_KV_PFC_BP "{kv_pfc_bp}"
 global UB_KV_ASU_QUEUE "{kv_asu_queue}"
+global UB_KV_CTP_CC "{kv_ctp_cc}"
 default ns3::UbDpu::PullMode "{pull_mode}"
 # Union-only DCQCN thresholds: applied only to CBFC bus switches (the union on the UB side);
 # RoCE (PFC) switches keep the ns3::UbSwitchDcqcn defaults above.
 global UB_UNION_DCQCN_KMIN_BYTES "{union_kmin}"
 global UB_UNION_DCQCN_KMAX_BYTES "{union_kmax}"
 global UB_UNION_DCQCN_PMAX "{union_pmax}"
+global UB_UNION_DCQCN_PER_VL_MARK "{union_per_vl_mark}"
 
 global UB_TRACE_ENABLE "true"
 global UB_TASK_TRACE_ENABLE "true"
@@ -676,6 +679,10 @@ def main(argv):
     p.add_argument("--union-kmin", default="5120",
                    help="union-only DCQCN Kmin in bytes (CBFC bus switches only; RoCE switches keep "
                         "the 5120 default). Lower to sensitize union per-NL FECN marking.")
+    p.add_argument("--union-per-vl-mark", action="store_true",
+                   help="the union marks a frame by its own VL's backlog only (default: the NL "
+                        "of two VLs shares one marking decision, so a lightly loaded VL is "
+                        "marked for its sibling VL's backlog)")
     p.add_argument("--union-kmax", default="204800",
                    help="union-only DCQCN Kmax in bytes (CBFC bus switches only; default 204800)")
     p.add_argument("--union-pmax", default="0.01",
@@ -760,6 +767,13 @@ def main(argv):
                    help="KV-push congestion scheme 1: the NPU echoes CNPs for FECN-marked data, "
                         "the 1825 turns them into a per-QP byte credit carried on the CQE, and "
                         "the 1815e starts a WQE only while the QP's outstanding WQEs fit in it")
+    p.add_argument("--kv-ctp-cc", action="store_true",
+                   help="KV-push over the UB transport's congestion control: the 1815e paces its "
+                        "KV data frames per (requester, VL) with the CTP sender rate control, "
+                        "and the 1825 answers a union FECN mark on KV data with a CNP to "
+                        "that 1815e (one per 50us per VL) that cuts its rate on that VL. The CTP rate control itself is on "
+                        "unless --no-cc. Independently of this switch the 1825 never carries a "
+                        "union mark onto the RoCE side.")
     p.add_argument("--kv-ipqcn", action="store_true",
                    help="RoCE side IPQCN: the 1825 paces its RoCE egress per destination NPU "
                         "(all its QPs and VLs share one sending rate). The NPU echoes CNPs for "
@@ -858,14 +872,21 @@ def main(argv):
                         "instead of its whole length (default: share * the 1815e's initial round "
                         "trip 5us + margin, at least two units)")
     p.add_argument("--kv-read-ahead", type=int, default=64,
-                   help="in-flight cap: SSD units of one IO read but not pushed yet at most")
+                   help="in-flight cap: SSD units of one IO the SSD queue may hold at most")
     p.add_argument("--kv-ssd-queue", default="24MB",
                    help="in-flight cap: bytes of a 1815e's IOs handed to the SSD or back but not "
                         "pushed yet at most; IOs go to the SSD round robin over requesters")
-    p.add_argument("--kv-inflight-gate-ssd", action="store_true",
+    p.add_argument("--kv-inflight-gate-ssd", action=argparse.BooleanOptionalAction, default=True,
                    help="take the in-flight credit when a unit is handed to the SSD, so the SSD "
-                        "reads a unit only when its flow has room (with --kv-inflight-cap); the "
-                        "credit then covers the SSD access time, raise --kv-inflight-margin")
+                        "reads a unit only when its flow has room (with --kv-inflight-cap; on by "
+                        "default, so nothing is read ahead); the credit then covers the SSD access "
+                        "time, raise --kv-inflight-margin. --no-kv-inflight-gate-ssd: a unit is "
+                        "checked for the in-flight credit when it is back from the SSD")
+    p.add_argument("--kv-inflight-ssd-time", default="avg", choices=["off", "avg", "max"],
+                   help="in-flight cap with the SSD read gated (the default): the 1815e times its "
+                        "SSD reads and the statistic of the access time over the last base window "
+                        "(avg, the default, or max) is added to the round trip that sizes the "
+                        "in-flight credit")
     p.add_argument("--kv-io-fifo", action="store_true",
                    help="in-flight cap: a 1815e reads and pushes a requester's IOs from the SSD in arrival "
                         "order, the requester's in-flight credit going to its oldest waiting IO; the IOs behind the first one only read ahead while it is full. "
@@ -983,6 +1004,7 @@ def main(argv):
     if args.kv_qp_dcqcn:
         args.kv_cc = True  # the CNPs of a QP reach the 1825's per-QP state and its completions carry the word
         args.kv_chain_granularity = "qp"
+        args.kv_credit_per_qp = "qp"  # the 1825 keeps one DCQCN rate per QP
         # The chain is sized from the rate (rate x NAND cycle / 2), which may be below one WQE:
         # the IOs then take it one 4KB unit at a time, as with the in-flight cap.
         args.kv_charge_per_unit = True
@@ -1264,6 +1286,7 @@ def main(argv):
                                                   kv_cc="true" if args.kv_cc else "false",
                                                   kv_qp_dcqcn="true" if args.kv_qp_dcqcn else "false",
                                                   kv_ipqcn="true" if args.kv_ipqcn else "false",
+                                                  kv_ctp_cc="true" if args.kv_ctp_cc else "false",
                                                   kv_ipqcn_cnp_period=args.kv_ipqcn_cnp_period,
                                                   kv_ipqcn_alpha_gain=args.kv_ipqcn_alpha_gain,
                                                   kv_ipqcn_line_rate=args.kv_ipqcn_line_rate,
@@ -1296,6 +1319,7 @@ def main(argv):
                                                   kv_node_credit="true" if args.kv_node_credit else "false",
                                                   kv_inflight_cap="true" if args.kv_inflight_cap else "false",
                                                   kv_inflight_gate_ssd="true" if args.kv_inflight_gate_ssd else "false",
+                                                  kv_inflight_ssd_time=args.kv_inflight_ssd_time,
                                                   kv_io_fifo="true" if args.kv_io_fifo else "false",
                                                   kv_ack_credit="true" if args.kv_ack_credit else "false",
                                                   kv_ack_port_bps=args.kv_ack_port_bps,
@@ -1359,6 +1383,7 @@ def main(argv):
                                                                    else args.npu_count * 1048576),
                                                   union_kmin=args.union_kmin,
                                                   union_kmax=args.union_kmax,
+                                                  union_per_vl_mark="true" if args.union_per_vl_mark else "false",
                                                   union_pmax=args.union_pmax,
                                                   cc_trace_enable="true" if args.cc_trace else "false",
                                                   port_trace_enable=("false" if args.no_port_trace

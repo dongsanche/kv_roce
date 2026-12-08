@@ -157,6 +157,7 @@ public:
         EventId ackGrowEvent;          // alpha grows while no congestion is reported
     };
     static bool KvCcEnabled();
+    static bool KvCtpCcEnabled();
     static bool KvAsuQueueEnabled();
     // Credit is taken per unit: KvChargePerUnit, or the node credit (its size may be any number of units).
     bool KvPerUnit() const;
@@ -183,6 +184,11 @@ public:
     static bool KvIoFifo();
     void KvRttSample(uint32_t requester, Time rtt);
     Time KvBaseRtt(const KvNodeCc& state) const;
+    // In-flight cap with the SSD read inside the credit (UB_KV_INFLIGHT_SSD_TIME): the 1815e
+    // times its SSD reads and the window statistic of the access time joins the round trip.
+    static int KvInflightSsdTime(); // 0 off, 1 average, 2 maximum over the window
+    void KvSsdTimeSample(Time sojourn);
+    Time KvSsdTimeEstimate() const;
     DataRate m_kvInflightShareBps;      // in-flight cap: this 1815e's part of the NPU's port
     uint64_t m_kvInflightMarginBytes{0}; // in-flight cap: queued bytes the cap allows on top
     Time m_kvFlowCycle{0};               // time division of the egress: length of one round; 0 = off
@@ -211,6 +217,15 @@ public:
     bool KvFlowSlotOpen(const KvPushTask& push, uint64_t bytes);
     void KvFlowCycleTick();
     Time m_kvRttBaseWindow;              // in-flight cap: window of the unloaded round trip
+    std::map<std::pair<uint64_t, uint32_t>, Time> m_kvSsdIssued; // (task, unit) -> SSD submit time
+    Time m_kvSsdWinStart{0};            // in-flight cap: start of the SSD access time window
+    Time m_kvSsdWinMax{0};
+    double m_kvSsdWinSum{0};            // seconds
+    uint64_t m_kvSsdWinCount{0};
+    Time m_kvSsdPrevMax{0};             // the previous window, kept until the next one closes
+    double m_kvSsdPrevSum{0};
+    uint64_t m_kvSsdPrevCount{0};
+    Time m_kvSsdApplied{0};             // the estimate the credits were last sized with
     void KvResizeNode(uint32_t requester);
     void OnKvCongestion(uint32_t requester);
     void KvRateIncrease(uint32_t requester);

@@ -1213,6 +1213,30 @@ UbDpu::DirectForwardKvFrame(Ptr<Packet> packet, uint32_t inPort, uint32_t outPor
                 // The 1815e completed the IO: re-reads still queued for it are obsolete.
                 m_kvCompletedTasks.insert(kvHeader.GetTaskId());
             }
+            if (cnaHeader.GetFecn() != 0)
+            {
+                // A union switch marked this frame on the UB side. That is the 1815e <-> 1825
+                // hop's congestion: it is not carried onto the RoCE wire (the NPU would echo a
+                // CNP and the 1825 would slow down for it); under UB_KV_CTP_CC the 1825 tells
+                // the 1815e instead, as CTP's receiver does.
+                packet->RemoveHeader(dlHeader);
+                packet->RemoveHeader(cnaHeader);
+                packet->RemoveHeader(kvHeader);
+                cnaHeader.SetFecn(0);
+                packet->AddHeader(kvHeader);
+                packet->AddHeader(cnaHeader);
+                UbDataLink::AddPacketHeader(packet,
+                                            dlHeader.GetCredit(),
+                                            dlHeader.GetACK(),
+                                            dlHeader.GetCreditTargetVL(),
+                                            dlHeader.GetPacketVL(),
+                                            dlHeader.GetRoutingType(),
+                                            static_cast<UbDatalinkHeaderConfig>(dlHeader.GetConfig()));
+                if (KvCtpCcEnabled())
+                {
+                    SendKvUbCnp(inPort, vl, scna);
+                }
+            }
             PendingPacket entry{packet, outPort, kvHeader.GetTaskId(), inPort};
             entry.srcNode = scna;
             entry.kvBytes = kvHeader.GetLength();
@@ -1309,6 +1333,11 @@ UbDpu::KvQpDcqcnCut(uint64_t key, KvQpCredit& qp)
                                                (1.0 - qp.dcqcnAlpha / 2.0)));
     qp.dcqcnAlpha = (1.0 - m_kvIpqcnAlphaGain) * qp.dcqcnAlpha + m_kvIpqcnAlphaGain;
     qp.creditChanged = true;
+    utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(),
+                                   static_cast<uint32_t>(key >> 32),
+                                   static_cast<uint32_t>(key),
+                                   "CUT",
+                                   qp.credit / 1000000ULL);
     if (!qp.rateEvent.IsPending())
     {
         qp.rateEvent =
@@ -1343,6 +1372,11 @@ UbDpu::KvQpDcqcnIncrease(uint64_t key)
             Simulator::Schedule(m_kvIpqcnTimer, &UbDpu::KvQpDcqcnIncrease, this, key);
     }
     qp.creditChanged = true;
+    utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(),
+                                   static_cast<uint32_t>(key >> 32),
+                                   static_cast<uint32_t>(key),
+                                   "INC",
+                                   qp.credit / 1000000ULL);
 }
 
 void
@@ -1833,6 +1867,69 @@ UbDpu::SendKvCredit(uint32_t ubPort,
     return true;
 }
 
+bool
+UbDpu::KvCtpCcEnabled()
+{
+    static const bool enabled = []() {
+        BooleanValue on;
+        return GlobalValue::GetValueByNameFailSafe("UB_KV_CTP_CC", on) && on.Get();
+    }();
+    return enabled;
+}
+
+bool
+UbDpu::SendKvUbCnp(uint32_t ubPort, uint8_t vl, uint32_t asuNode)
+{
+    Ptr<Node> node = GetObject<Node>();
+    if (node == nullptr)
+    {
+        return false;
+    }
+    const Time now = Simulator::Now();
+    const auto last = m_kvUbCnpLast.find({asuNode, vl});
+    if (last != m_kvUbCnpLast.end() && now - last->second < m_kvUbCnpInterval)
+    {
+        return false; // rate limited: CTP's receiver sends one CNP per interval per flow
+    }
+    if (std::getenv("KVDBG_CTPCC"))
+    {
+        utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), asuNode, vl,
+                                       last != m_kvUbCnpLast.end() ? "UBCNPSKIP" : "UBCNPTRY", 0);
+    }
+    m_kvUbCnpLast[{asuNode, vl}] = now;
+
+    UbKvHeader kv;
+    kv.SetOpcode(static_cast<uint8_t>(KvOpcode::KV_UB_CNP));
+    kv.SetVl(vl);
+    Ptr<Packet> packet = Create<Packet>(0);
+    packet->AddHeader(kv);
+    UbCna16NetworkHeader cnaHeader;
+    cnaHeader.SetScna(static_cast<uint16_t>(utils::NodeIdToCna16(node->GetId())));
+    cnaHeader.SetDcna(static_cast<uint16_t>(utils::NodeIdToCna16(asuNode)));
+    cnaHeader.SetServiceLevel(vl);
+    cnaHeader.SetNlp(UB_CNA_NLP_KVPUSH);
+    packet->AddHeader(cnaHeader);
+    UbDataLink::AddPacketHeader(packet,
+                                false,
+                                false,
+                                vl,
+                                vl,
+                                RoutingType::PER_FLOW_SHORTEST_PATHS,
+                                UbDatalinkHeaderConfig::PACKET_CNA16);
+    Ptr<UbPort> outDev = DynamicCast<UbPort>(node->GetDevice(ubPort));
+    if (outDev == nullptr || !outDev->GetUbQueue()->CanEnqueue(packet->GetSize()) ||
+        !outDev->EnqueueToEgress(std::make_tuple(ubPort, vl, packet)))
+    {
+        return false;
+    }
+    outDev->TriggerTransmit();
+    if (std::getenv("KVDBG_CTPCC"))
+    {
+        utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), asuNode, vl, "UBCNPTX", 0);
+    }
+    return true;
+}
+
 void
 UbDpu::QueueKvCredit(uint32_t ubPort,
                      uint8_t vl,
@@ -2203,8 +2300,16 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
     }
     Ptr<Node> node = GetObject<Node>();
     Ptr<UbPort> outDevice = node != nullptr ? DynamicCast<UbPort>(node->GetDevice(portId)) : nullptr;
+    if (std::getenv("KVDBG_TRY"))
+    {
+        utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), 0, vl, "FWDTRY", lane->second.size());
+    }
     if (outDevice == nullptr || IsRoceVlPaused(portId, vl))
     {
+        if (std::getenv("KVDBG_WAIT"))
+        {
+            utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), 0, vl, "PAUSED", lane->second.size());
+        }
         return false; // RoCE PFC has paused this VL on this port: hold in the receive buffer
     }
     // IPQCN: the lane holds the frames of several NPUs; send the first whose NPU's pacer
@@ -2226,6 +2331,15 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
                 wait = std::min(wait,
                                 KvIpqcnWaitTime(lane->second[k].kvNpu, lane->second[k].packet->GetSize()));
             }
+            if (std::getenv("KVDBG_WAIT"))
+            {
+                const KvIpqcnState& st = m_kvIpqcn[lane->second.front().kvNpu];
+                utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(),
+                                               lane->second.front().kvNpu,
+                                               vl,
+                                               "IPWAIT",
+                                               (st.currentBps / 1000000ULL) * 100000 + lane->second.size());
+            }
             ScheduleKvLaneRetry(portId, vl, wait); // the pacer schedules the retry
             return false;
         }
@@ -2234,6 +2348,10 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
     Ptr<UbEgressQueue> egress = outDevice->GetUbQueue();
     if (egress != nullptr && !egress->CanEnqueue(front.packet->GetSize()))
     {
+        if (std::getenv("KVDBG_WAIT"))
+        {
+            utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), 0, vl, "EQFULL", lane->second.size());
+        }
         return false; // transmit queue full
     }
     if ((m_kvLaneRateBps > 0 || m_kvLanePaceDynamic) &&
@@ -2243,6 +2361,10 @@ UbDpu::ForwardKvFrame(uint32_t portId, uint8_t vl)
     }
     if (!outDevice->EnqueueToEgress(std::make_tuple(portId, vl, front.packet)))
     {
+        if (std::getenv("KVDBG_WAIT"))
+        {
+            utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), 0, vl, "EQREJ", lane->second.size());
+        }
         return false;
     }
     // Off the lane before the transmit trigger: an idle port sends at once and refills itself
@@ -2412,13 +2534,16 @@ UbDpu::KvIpqcnOnCnp(uint32_t npu)
         state.currentBps = std::min(m_kvIpqcnInitialRate.GetBitRate(), lineRate);
         state.targetBps = state.currentBps;
         state.lastCut = now - m_kvIpqcnCnpPeriod;
+        state.alpha = m_kvIpqcnAlphaGain; // DCQCN: the first cut is alpha / 2 with alpha at its start
     }
+    utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), npu, 0, "IPCNP", state.currentBps / 1000000ULL);
     // The NPU's QPs each send their own CNPs: within one period they count as one congestion.
     if (now - state.lastCut < m_kvIpqcnCnpPeriod)
     {
         return;
     }
     state.lastCut = now;
+    utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), npu, 0, "IPCUT", state.currentBps / 1000000ULL);
     state.targetBps = state.currentBps;
     state.currentBps = std::max<uint64_t>(
         m_kvIpqcnMinRate.GetBitRate(),
@@ -2427,6 +2552,7 @@ UbDpu::KvIpqcnOnCnp(uint32_t npu)
     state.timeEvents = 0;
     state.byteEvents = 0;
     state.bytesSinceEvent = 0;
+    utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), npu, 0, "IPNEW", state.currentBps / 1000000ULL);
     if (!state.timerEvent.IsPending())
     {
         state.timerEvent = Simulator::Schedule(m_kvIpqcnTimer, &UbDpu::KvIpqcnOnTimer, this, npu);
@@ -2476,7 +2602,7 @@ UbDpu::KvIpqcnOnTimer(uint32_t npu)
     }
     else
     {
-        state.alpha = 1.0; // back at line rate: a new congestion cuts as a first one would
+        state.alpha = m_kvIpqcnAlphaGain; // back at line rate: a new congestion cuts as a first one would
     }
 }
 
@@ -2620,6 +2746,10 @@ UbDpu::TrySendKv(uint8_t vl)
             continue;
         }
         Ptr<UbPort> outDevice = DynamicCast<UbPort>(node->GetDevice(lane.first.first));
+        if (outDevice != nullptr && outDevice->IsBusy() && std::getenv("KVDBG_WAIT"))
+        {
+            utils::UbUtils::KvQpRateNotify(GetObject<Node>()->GetId(), 0, vl, "LANEBUSY", lane.second.size());
+        }
         if (outDevice != nullptr && !outDevice->IsBusy() && ForwardKvFrame(lane.first.first, vl))
         {
             OnEgressQueueDrained(outDevice);

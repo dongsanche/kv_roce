@@ -243,6 +243,7 @@ class UbDpu : public UbSwitch
     void KvQpDcqcnCut(uint64_t key, KvQpCredit& qp);
     void KvQpDcqcnIncrease(uint64_t key);
     static bool KvCcEnabled();
+    static bool KvCtpCcEnabled();
     static bool KvPfcBpEnabled();
     void KvWqeRelease(uint64_t bytes, uint8_t vl);
     static bool KvAsuQueueEnabled();
@@ -452,6 +453,13 @@ class UbDpu : public UbSwitch
     // KvCnpSignalOnly: tell the 1815e that the requester's QP met congestion (a KV_CREDIT frame
     // without a credit); at most one such word per requester node waits for the UB egress.
     void SendKvCnpSignal(Ptr<Packet> cnp, uint32_t outPort);
+    // UB_KV_CTP_CC: a union switch marked a KV data frame of (1815e, VL) coming in on ubPort.
+    // The 1825 sends that 1815e a KV_UB_CNP on the same VL, at most one per m_kvUbCnpInterval
+    // (the CTP receiver's CNP interval); a frame the UB egress has no room for is dropped, the
+    // next marked frame asks again.
+    bool SendKvUbCnp(uint32_t ubPort, uint8_t vl, uint32_t asuNode);
+    std::map<std::pair<uint32_t, uint8_t>, Time> m_kvUbCnpLast; // (1815e, VL) -> last CNP sent
+    Time m_kvUbCnpInterval{MicroSeconds(50)};
     // Scheme 1: a PFC pause of (port, vl) presses the credits of the requesters it holds.
     void KvPressOnPfcPause(uint32_t portId, uint8_t vl);
     Time m_kvGrowQuiet{MicroSeconds(50)};
