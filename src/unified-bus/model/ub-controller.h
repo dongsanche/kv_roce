@@ -277,8 +277,26 @@ public:
     // KvChargePerUnit: pushes with a unit waiting for credit. In task order, unless the in-flight
     // cap is on: then a push that has pushed a unit goes to the back, so the credit that comes
     // back goes to the next IO in line (the QPs take turns) instead of to the same IO.
-    std::deque<uint64_t> m_kvStarved;
+    // An entry of that line. With the in-flight cap the line also keeps what a round needs to
+    // step over an IO without pumping it: the size of its next unit and the chain that unit
+    // takes its credit from.
+    struct KvStarvedIo
+    {
+        uint64_t taskKey{0};
+        uint32_t chain{0};    // index of the IO's credit chain in m_kvChainRefused
+        uint32_t need{0};     // bytes of the IO's next unit; 0 when it has none ready
+        uint32_t node{0};     // the requester
+    };
+    static constexpr uint32_t KV_NO_CHAIN = std::numeric_limits<uint32_t>::max(); // no chain to step over
+    std::deque<KvStarvedIo> m_kvStarved;
     std::map<uint64_t, uint32_t> m_kvStarvedIn; // the keys in m_kvStarved, each once -> their requester
+    std::map<uint64_t, uint32_t> m_kvChainIdx;  // chain key -> index in m_kvChainRefused
+    std::vector<uint64_t> m_kvChainRefused;     // round: least unit size each chain has refused; 0 = none
+    std::map<uint32_t, uint64_t> m_kvPoolRefused; // per-QP chains: the same for the requester's pool
+    uint32_t KvChainRefusedIdx(uint64_t chainKey);
+    bool KvSkipRefused();
+    bool KvRefused(const KvStarvedIo& io) const;
+    void KvNoteRefusal(const KvStarvedIo& io);
     std::map<uint32_t, uint32_t> m_kvStarvedPerNode; // UB_KV_IO_FIFO: waiting IOs of each requester
     bool m_kvUnitCharged{false};              // PumpKvPush: whether its last call took a unit's credit
     bool m_kvPumpFront{false};                // PumpKvPush: called for the front of m_kvStarved
