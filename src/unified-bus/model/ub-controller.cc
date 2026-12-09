@@ -72,7 +72,8 @@ TypeId UbController::GetTypeId()
                            "IOs wait per requester and are handed to the SSD round robin over the "
                            "requesters, at most KvSsdReadAheadUnits units of an IO at a time (one "
                            "unit leaves the 1815e's queue as one is pushed). 0: every IO's units are "
-                           "issued at its start, in arrival order.",
+                           "issued at its start, in arrival order; unbounded with the per-QP DCQCN "
+                           "chains, whose credit is the limit.",
                            UintegerValue(0),
                            MakeUintegerAccessor(&UbController::m_kvSsdQueueBytes),
                            MakeUintegerChecker<uint64_t>())
@@ -80,7 +81,7 @@ TypeId UbController::GetTypeId()
                            "1815e request queue: with the in-flight cap, the most SSD units of one "
                            "IO read but not back yet; a unit is handed to the SSD as one comes back "
                            "(as one is pushed, with KvSsdQueueBytes). 0: every unit is issued at "
-                           "the IO's start.",
+                           "the IO's start; unbounded with the per-QP DCQCN chains.",
                            UintegerValue(0),
                            MakeUintegerAccessor(&UbController::m_kvSsdReadAheadUnits),
                            MakeUintegerChecker<uint32_t>())
@@ -93,8 +94,9 @@ TypeId UbController::GetTypeId()
                            MakeUintegerChecker<uint64_t>())
             .AddAttribute("KvChargePerUnit",
                           "1815e request queue: an IO takes its credit one 4KB unit at a time (one "
-                          "unit to start, one more per unit as its units leave) instead of its "
-                          "whole length when it starts. The credit then bounds the IO's "
+                          "unit to start, one more per unit as it leaves, or as it is handed to the "
+                          "SSD with the in-flight cap's gate or the per-QP DCQCN chains) instead of "
+                          "its whole length when it starts. The credit then bounds the IO's "
                           "unacknowledged bytes (credit / round trip paces it) and may be smaller "
                           "than the IO, down to nothing: an IO whose credit is used up waits with "
                           "its next unit until the 1825 acknowledges earlier units.",
@@ -1712,8 +1714,11 @@ UbController::KvInflightGateSsd()
 {
     static const bool enabled = []() {
         BooleanValue on;
-        return KvInflightCapEnabled() && GlobalValue::GetValueByNameFailSafe("UB_KV_INFLIGHT_GATE_SSD", on) &&
-               on.Get();
+        // Per-QP DCQCN chains are always charged at the SSD: a unit is read only while its QP's
+        // chain has room for it.
+        return KvQpDcqcnEnabled() ||
+               (KvInflightCapEnabled() &&
+                GlobalValue::GetValueByNameFailSafe("UB_KV_INFLIGHT_GATE_SSD", on) && on.Get());
     }();
     return enabled;
 }
@@ -2648,6 +2653,13 @@ UbController::KvSubmitReadUnit(uint64_t taskKey, uint32_t unitIndex)
 bool
 UbController::KvSsdPaced() const
 {
+    // Per-QP DCQCN chains take their credit at the SSD too, so their units go through the pump;
+    // without the in-flight cap the queue and the read ahead are unbounded and the chain's credit
+    // is the only limit.
+    if (KvQpDcqcnEnabled())
+    {
+        return true;
+    }
     return KvInflightCapEnabled() && m_kvSsdQueueBytes > 0 && m_kvSsdReadAheadUnits > 0;
 }
 
@@ -2655,9 +2667,12 @@ void
 UbController::KvSsdPump()
 {
     const uint64_t unit = m_kvSsdReadUnitBytes > 0 ? m_kvSsdReadUnitBytes : 4096;
-    const uint32_t ahead = m_kvSsdReadAheadUnits;
+    const uint32_t ahead =
+        m_kvSsdReadAheadUnits > 0 ? m_kvSsdReadAheadUnits : std::numeric_limits<uint32_t>::max();
+    const uint64_t queueBytes =
+        m_kvSsdQueueBytes > 0 ? m_kvSsdQueueBytes : std::numeric_limits<uint64_t>::max();
     bool progress = true;
-    while (progress && !m_kvSsdWait.empty() && m_kvSsdInflight + unit <= m_kvSsdQueueBytes)
+    while (progress && !m_kvSsdWait.empty() && m_kvSsdInflight + unit <= queueBytes)
     {
         progress = false;
         // One turn per requester, round robin from the one served last: a requester's backlog
@@ -2772,7 +2787,7 @@ UbController::KvSsdPump()
                 line.push_back(taskKey);
                 line.pop_front();
             }
-            if (m_kvSsdInflight + unit > m_kvSsdQueueBytes)
+            if (m_kvSsdInflight + unit > queueBytes)
             {
                 break;
             }

@@ -252,6 +252,8 @@ public:
     void KvScheduleCheck();
     void SubmitKvRead(uint64_t taskKey);
     void KvSubmitReadUnit(uint64_t taskKey, uint32_t unitIndex);
+    // Units go to the SSD through KvSsdPump: with the in-flight cap (bounded queue and read
+    // ahead) or with per-QP DCQCN chains (unbounded, the chain's credit is the limit).
     bool KvSsdPaced() const;
     void KvSsdPump();
     void OnKvReadUnit(uint64_t taskKey, uint32_t unitIndex);

@@ -768,7 +768,9 @@ def main(argv):
                    help="1825 per-QP DCQCN rate: the 1825 keeps a DCQCN rate per QP (its CNPs cut "
                         "it, the IPQCN timer and byte-counter parameters raise it) and carries it "
                         "to the 1815e on the QP's completions; the 1815e sizes that QP's chain "
-                        "from it (rate x NAND cycle / 2). Turns on --kv-cc and per-QP chains")
+                        "from it (rate x NAND cycle / 2). Turns on --kv-cc and per-QP chains. "
+                        "A unit takes its chain's credit when it is handed to the SSD, so the "
+                        "SSD reads a unit only while its QP's chain has room for it")
     p.add_argument("--kv-cc", action="store_true",
                    help="KV-push congestion scheme 1: the NPU echoes CNPs for FECN-marked data, "
                         "the 1825 turns them into a per-QP byte credit carried on the CQE, and "
